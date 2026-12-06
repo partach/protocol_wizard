@@ -26,6 +26,7 @@ _MODULES_TO_STUB = [
     "homeassistant.helpers.device_registry",
     "homeassistant.helpers.dispatcher",
     "homeassistant.helpers.service",
+    "homeassistant.loader",
     "homeassistant.components",
     "homeassistant.components.sensor",
     "homeassistant.components.number",
