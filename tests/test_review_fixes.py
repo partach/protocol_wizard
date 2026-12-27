@@ -392,6 +392,25 @@ class TestShippedFiles:
         for path in (COMPONENT / "translations").glob("*.json"):
             json.loads(path.read_text(encoding="utf-8"))
 
+    def test_translation_texts_pass_hassfest_rules(self):
+        """Hassfest: braces only around identifier placeholders, never quoted, no HTML."""
+        def texts(node, path=""):
+            if isinstance(node, dict):
+                for key, value in node.items():
+                    yield from texts(value, f"{path}.{key}" if path else key)
+            else:
+                yield path, node
+
+        for path in (COMPONENT / "translations").glob("*.json"):
+            for key, text in texts(json.loads(path.read_text(encoding="utf-8"))):
+                where = f"{path.name}: {key}"
+                assert isinstance(text, str), where
+                placeholders = re.findall(r"\{([^{}]*)\}", text)
+                assert all(re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_]*", name) for name in placeholders), where
+                assert text.count("{") == text.count("}") == len(placeholders), where
+                assert not re.search(r"'\{[^{}]*\}'", text), where
+                assert not re.search(r"<[^>]*>", text), where
+
     def test_card_loads_no_code_from_the_internet(self):
         card = (COMPONENT / "frontend" / "protocol_wizard.js").read_text()
         imports = re.findall(r'^\s*import\s[^;]*?from\s+["\']([^"\']+)["\']', card, re.MULTILINE)
