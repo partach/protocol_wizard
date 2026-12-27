@@ -19,6 +19,7 @@ from homeassistant.core import HomeAssistant, ServiceCall
 from pymodbus.client import AsyncModbusSerialClient, AsyncModbusTcpClient, AsyncModbusUdpClient
 from homeassistant.exceptions import ConfigEntryNotReady, HomeAssistantError, Unauthorized
 from homeassistant.helpers.service import SupportsResponse
+from homeassistant.loader import async_get_integration
 from datetime import timedelta
 # Import protocol registry and plugins
 from .protocols import ProtocolRegistry
@@ -127,6 +128,12 @@ def _is_card_resource(url: str) -> bool:
     return url.split("?")[0].endswith(CARD_PATH_SUFFIX)
 
 
+def _versioned_url(url: str, version: str | None) -> str:
+    """Return url with ?v=<version>, so browsers fetch the card again after an update."""
+    path = url.split("?")[0]
+    return f"{path}?v={version}" if version else path
+
+
 async def async_register_card(hass: HomeAssistant, entry: ConfigEntry):
     """Register the custom card as a Lovelace resource, exactly once."""
     lovelace_data = hass.data.get("lovelace")
@@ -141,6 +148,14 @@ async def async_register_card(hass: HomeAssistant, entry: ConfigEntry):
 
     if not getattr(resources, "loaded", True):
         await resources.async_load()
+
+    # Browsers cache the card by its URL. Carrying the integration version in
+    # it makes them load the new card after an update without a cache clear.
+    try:
+        version = str((await async_get_integration(hass, DOMAIN)).version or "") or None
+    except Exception as err:
+        _LOGGER.debug("Could not read the integration version: %s", err)
+        version = None
 
     existing = [
         item for item in resources.async_items()
@@ -171,19 +186,36 @@ async def async_register_card(hass: HomeAssistant, entry: ConfigEntry):
             else:
                 _LOGGER.info("Removed duplicate card resource: %s", duplicate.get("url"))
 
-        _LOGGER.debug("Card already registered: %s", existing[0].get("url"))
+        # Keep the entry and its path (whoever wrote it), but point it at this version.
+        current = existing[0]
+        wanted = _versioned_url(current.get("url", ""), version)
+        if (
+            version
+            and current.get("id")
+            and current.get("url") != wanted
+            and hasattr(resources, "async_update_item")
+        ):
+            try:
+                await resources.async_update_item(current["id"], {"url": wanted})
+            except (HomeAssistantError, KeyError, ValueError) as err:
+                _LOGGER.debug("Could not update card resource %s: %s", current.get("url"), err)
+            else:
+                _LOGGER.debug("Card resource updated: %s", wanted)
+        else:
+            _LOGGER.debug("Card already registered: %s", current.get("url"))
         return
 
+    url = _versioned_url(CARD_URL, version)
     try:
         await resources.async_create_item({
             "res_type": "module",
-            "url": CARD_URL,
+            "url": url,
         })
     except (HomeAssistantError, KeyError, ValueError) as err:
-        _LOGGER.warning("Could not register card resource %s: %s", CARD_URL, err)
+        _LOGGER.warning("Could not register card resource %s: %s", url, err)
         return
 
-    _LOGGER.debug("Card registered: %s", CARD_URL)
+    _LOGGER.debug("Card registered: %s", url)
 
 
 def _get_update_interval(entry: ConfigEntry) -> timedelta:
