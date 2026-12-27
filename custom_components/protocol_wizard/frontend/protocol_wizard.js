@@ -1,4 +1,7 @@
-import { LitElement, html, css } from "https://unpkg.com/lit?module";
+// Lit is shipped with the integration (lit.min.js next to this file) instead of
+// being loaded from a CDN: no third-party code at runtime, and the card also
+// works without internet access.
+import { LitElement, html, css } from "./lit.min.js";
 
 class ProtocolWizardCard extends LitElement {
   static get properties() {
@@ -395,16 +398,19 @@ class ProtocolWizardCard extends LitElement {
     this.requestUpdate();
 
     try {
+      // Each reader returns false when it did not read anything
+      let ok = false;
       if (this._protocol === "modbus") {
-        await this._sendModbusRead(targetEntity);
+        ok = await this._sendModbusRead(targetEntity);
       } else if (this._protocol === "snmp") {
-        await this._sendSnmpRead(targetEntity);
+        ok = await this._sendSnmpRead(targetEntity);
       } else if (this._protocol === "mqtt") { 
-        await this._sendMqttRead(targetEntity);
+        ok = await this._sendMqttRead(targetEntity);
       } else if (this._protocol === "bacnet") {
-        await this._sendBacnetRead(targetEntity);
+        ok = await this._sendBacnetRead(targetEntity);
       }
-      this._lastReadSuccess = true; // Mark success
+      this._lastReadSuccess = ok !== false; // Mark success
+      this.requestUpdate();
     } catch (err) {
       console.error("Read error:", err);
       this._status = `Read failed: ${err.message || err}`;
@@ -413,11 +419,16 @@ class ProtocolWizardCard extends LitElement {
     }
   }
 
+  // Service responses arrive as { context, response }
+  _serviceResponse(result) {
+    return result?.response ?? result ?? {};
+  }
+
   async _sendModbusRead(targetEntity) {
     if (this._modbusAddress === undefined) {
       this._status = "Missing address";
       this.requestUpdate();
-      return;
+      return false;
     }
 
     const result = await this.hass.callWS({
@@ -437,18 +448,22 @@ class ProtocolWizardCard extends LitElement {
       return_response: true,
     });
 
+    const response = this._serviceResponse(result);
+    // The type an "auto" read found (also inside the value in raw mode)
+    const detectedType = response.detected_type || response.value?.detected_type;
+
     // Store read data for entity creation (NEW)
     this._lastReadData = {
       address: this._modbusAddress,
       register_type: this._modbusRegisterType === "auto" 
-        ? (result?.detected_type || "holding") 
+        ? (detectedType || "holding") 
         : this._modbusRegisterType,
       data_type: this._modbusDataType,
       size: this._modbusSize,
       byte_order: this._modbusByteOrder,
       word_order: this._modbusWordOrder,
-      value: result?.value ?? result?.response?.value ?? null,
-      raw: result?.value ?? result?.response?.value ?? null,  // Store for table
+      value: response.value ?? null,
+      raw: response.value ?? null,  // Store for table
     };
 
     let displayValue = "";
@@ -502,16 +517,18 @@ class ProtocolWizardCard extends LitElement {
     }
 
     this._writeValue = displayValue;
-    this._status = "Read OK";
-    this._lastReadSuccess = true;
+    this._status = (this._modbusRegisterType === "auto" && detectedType)
+      ? `Read OK (${detectedType})`
+      : "Read OK";
     this.requestUpdate();
+    return true;
   }
 
   async _sendSnmpRead(targetEntity) {
     if (!this._snmpOid) {
       this._status = "Missing OID";
       this.requestUpdate();
-      return;
+      return false;
     }
 
     const result = await this.hass.callWS({
@@ -538,51 +555,50 @@ class ProtocolWizardCard extends LitElement {
     this._writeValue = value !== null ? String(value) : "No value";
     this._status = "Read OK";
     this.requestUpdate();
+    return true;
+  }
+
+  _bacnetDataType() {
+    // Data type that fits the selected object type
+    const objectType = (this._bacnetObjectType || "").toLowerCase();
+    if (objectType.startsWith("binary")) return "boolean";
+    if (objectType.startsWith("multistate")) return "unsigned";
+    return "float";
   }
 
   async _sendBacnetRead(targetEntity) {
     this._bacnetAddress = `${this._bacnetObjectType}:${this._bacnetInstance}:${this._bacnetProperty}`;
-    
-    this._selectedStatus = "Reading...";
-    this.requestUpdate();
 
-    try {
-      const result = await this.hass.callWS({
-        type: "call_service",
-        domain: "protocol_wizard",
-        service: "read_bacnet",
-        service_data: {
-          entity_id: targetEntity,
-          device_id: this.config.device_id,
-          device_instance: this._bacnetDeviceInstance,
-          address: this._bacnetAddress,
-        },
-        return_response: true,
-      });
-
-      const value = result?.value ?? result?.response?.value ?? null;
-      
-      // Store read data for entity creation
-      this._lastReadData = {
+    // Errors are reported by _sendRead
+    const result = await this.hass.callWS({
+      type: "call_service",
+      domain: "protocol_wizard",
+      service: "read_bacnet",
+      service_data: {
+        entity_id: targetEntity,
+        device_id: this.config.device_id,
+        device_instance: this._bacnetDeviceInstance,
         address: this._bacnetAddress,
-        data_type: "float",
-        value: value,
-        table: {
-          value: value !== null ? String(value) : "No value",
-        },
-      };
-      
-      this._writeValue = value !== null ? String(value) : "No value";
-      this._status = "Read OK";
-      this._lastReadSuccess = true;
-      this.requestUpdate();
-      
-    } catch (err) {
-      console.error("BACnet read error:", err);
-      this._selectedStatus = `Read failed: ${err.message || err}`;
-      this._lastReadSuccess = false;
-      this.requestUpdate();
-    }
+      },
+      return_response: true,
+    });
+
+    const value = result?.value ?? result?.response?.value ?? null;
+
+    // Store read data for entity creation
+    this._lastReadData = {
+      address: this._bacnetAddress,
+      data_type: this._bacnetProperty === "presentValue" ? this._bacnetDataType() : "string",
+      value: value,
+      table: {
+        value: value !== null ? String(value) : "No value",
+      },
+    };
+
+    this._writeValue = value !== null ? String(value) : "No value";
+    this._status = "Read OK";
+    this.requestUpdate();
+    return true;
   }
 
   async _sendWrite() {
@@ -643,7 +659,10 @@ class ProtocolWizardCard extends LitElement {
         data_type: this._modbusDataType || "uint16",
         byte_order: this._modbusByteOrder || "big",
         word_order: this._modbusWordOrder || "big",
-        value: this._parseWriteValue(),
+        // Text is written as typed ("on" or "1" must not become true)
+        ...(this._modbusDataType === "string"
+          ? { value: String(this._writeValue ?? ""), size: Number(this._modbusSize) || 1 }
+          : { value: this._parseWriteValue() }),
       },
     });
 
@@ -675,39 +694,24 @@ class ProtocolWizardCard extends LitElement {
   }
 
   async _sendBacnetWrite(targetEntity) {
-    if (!this._writeValue) {
-      this._writeStatus = "Missing value";
-      this.requestUpdate();
-      return;
-    }
-
     this._bacnetAddress = `${this._bacnetObjectType}:${this._bacnetInstance}:${this._bacnetProperty}`;
-    
-    this._writeStatus = "Writing...";
+
+    // Errors are reported by _sendWrite
+    await this.hass.callWS({
+      type: "call_service",
+      domain: "protocol_wizard",
+      service: "write_bacnet",
+      service_data: {
+        entity_id: targetEntity,
+        device_id: this.config.device_id,
+        device_instance: this._bacnetDeviceInstance,
+        address: this._bacnetAddress,
+        value: this._parseWriteValue(),
+      },
+    });
+
+    this._status = "Write OK";
     this.requestUpdate();
-
-    try {
-      await this.hass.callWS({
-        type: "call_service",
-        domain: "protocol_wizard",
-        service: "write_bacnet",
-        service_data: {
-          entity_id: targetEntity,
-          device_id: this.config.device_id,
-          device_instance: this._bacnetDeviceInstance,
-          address: this._bacnetAddress,
-          value: this._parseWriteValue(),
-        },
-      });
-
-      this._writeStatus = "Write OK";
-      this.requestUpdate();
-      
-    } catch (err) {
-      console.error("BACnet write error:", err);
-      this._writeStatus = `Write failed: ${err.message || err}`;
-      this.requestUpdate();
-    }
   }
 
   // NEW: Entity creation methods
@@ -723,6 +727,11 @@ class ProtocolWizardCard extends LitElement {
       const oidParts = (this._lastReadData?.address || "").split(".");
       const lastPart = oidParts[oidParts.length - 1] || "unknown";
       this._newEntityName = `snmp_oid_${lastPart}`;
+    } else if (this._protocol === "mqtt") {
+      const topicParts = (this._lastReadData?.address || "").split("/").filter(p => p && p !== "#" && p !== "+");
+      this._newEntityName = topicParts[topicParts.length - 1] || "mqtt_topic";
+    } else if (this._protocol === "bacnet") {
+      this._newEntityName = `${this._bacnetObjectType}_${this._bacnetInstance}`;
     }
     
     this.requestUpdate();
@@ -804,7 +813,7 @@ class ProtocolWizardCard extends LitElement {
       } else if (this._protocol === "bacnet") {
         serviceData = {
           ...serviceData,
-          data_type: "float",  // Default for BACnet
+          data_type: this._lastReadData.data_type || "float",
         };
       }
 
@@ -837,7 +846,7 @@ class ProtocolWizardCard extends LitElement {
     if (!this._mqttTopic) {
         this._status = "Missing topic";
         this.requestUpdate();
-        return;
+        return false;
     }
 
     const result = await this.hass.callWS({
@@ -864,6 +873,7 @@ class ProtocolWizardCard extends LitElement {
     this._writeValue = value !== null ? String(value) : "No value";
     this._status = "Read OK";
     this.requestUpdate();
+    return true;
     }
 
     // Add MQTT write method:
@@ -1082,7 +1092,7 @@ class ProtocolWizardCard extends LitElement {
           type="number"
           placeholder="1"
           min="1"
-          max="20"
+          max="125"
           .value=${this._modbusSize}
           @input=${e => this._modbusSize = Number(e.target.value)}
         />

@@ -11,6 +11,7 @@ from abc import ABC, abstractmethod
 import json
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.config_entries import ConfigEntry
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from homeassistant.helpers.entity import DeviceInfo, Entity, EntityCategory
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
@@ -29,6 +30,7 @@ from .const import (
     CONF_PROTOCOL,
     CONF_SLAVES,
     CONF_BACNET_DEVICES,
+    CONF_IP,
     SIGNAL_ENTITY_SYNC,
 )
 from .protocols.base import BaseProtocolCoordinator
@@ -203,6 +205,38 @@ class BaseEntityManager(ABC):
         """Generate consistent key from entity name."""
         return name.lower().strip().replace(" ", "_")
 
+    def _effective_config(self, entity_config: dict) -> dict:
+        """Entity config with a Modbus "auto" register type resolved.
+
+        The stored configuration keeps "auto"; the detected type (remembered by
+        the coordinator and saved alongside the entity) decides which platform
+        the entity belongs to and is part of its unique_id.
+        """
+        if str(entity_config.get("register_type", "")).lower() != "auto":
+            return entity_config
+
+        resolve = getattr(self.coordinator, "resolve_register_type", None)
+        if resolve is None:
+            return entity_config
+
+        resolved = resolve(entity_config)
+        if resolved == "auto":
+            # Not detected (device offline since the entity was added): reuse an
+            # entity that already exists rather than creating a second one.
+            resolved = self._registered_register_type(entity_config) or "auto"
+        if resolved == "auto":
+            return entity_config
+        return {**entity_config, "register_type": resolved}
+
+    def _registered_register_type(self, entity_config: dict) -> str | None:
+        """Register type under which an "auto" entity is already registered."""
+        domain = self._get_entity_type_suffix()
+        for register_type in ("holding", "input", "coil", "discrete"):
+            unique_id = self._unique_id({**entity_config, "register_type": register_type})
+            if self.ent_reg.async_get_entity_id(domain, "protocol_wizard", unique_id):
+                return register_type
+        return None
+
     def _unique_id(self, entity_config: dict) -> str:
         """Generate stable unique_id, including slave_id for multi-slave."""
         address = entity_config.get("address", "unknown")
@@ -279,9 +313,23 @@ class BaseEntityManager(ABC):
 
         desired_ids = set()
         new_entities: list[Entity] = []
+        current_configs = [self._effective_config(c) for c in current_configs if c.get("name")]
+        seen_keys: set[str] = set()
 
         for config in current_configs:
             entity_name = config.get("name", "unknown")
+
+            # Values are keyed by name: a second entity with the same name on
+            # this device would show the first one's value.
+            name_key = self._entity_key(entity_name)
+            if name_key in seen_keys:
+                if self._get_entity_type_suffix() == "sensor":
+                    _LOGGER.warning(
+                        "Several entities are named '%s' on %s - they will show the same value; rename one",
+                        entity_name, self.entry.title,
+                    )
+            seen_keys.add(name_key)
+
             should_create = self._should_create_entity(config)
             _LOGGER.debug("[EntityManager] Processing config '%s': should_create=%s for %s",
                          entity_name, should_create, self._get_entity_type_suffix())
@@ -388,7 +436,7 @@ class ProtocolWizardSensorBase(CoordinatorEntity, SensorEntity):
     
     @property
     def native_value(self):
-        return self.coordinator.data.get(self._key)
+        return (self.coordinator.data or {}).get(self._key)
     
     @property
     def available(self) -> bool:
@@ -397,12 +445,13 @@ class ProtocolWizardSensorBase(CoordinatorEntity, SensorEntity):
     @property
     def extra_state_attributes(self):
         """Return extra state attributes for walk output."""
-        attrs = super().extra_state_attributes or {}
+        attrs = dict(super().extra_state_attributes or {})
 
         # Check if coordinator has raw data for this entity
         raw_key = f"{self._key}_raw"
-        if raw_key in self.coordinator.data:
-            attrs["raw_output"] = self.coordinator.data[raw_key]
+        data = self.coordinator.data or {}
+        if raw_key in data:
+            attrs["raw_output"] = data[raw_key]
 
         return attrs
 
@@ -437,9 +486,17 @@ class ProtocolWizardNumberBase(CoordinatorEntity, NumberEntity):
         defaults = get_safe_number_defaults(self.data_type)
     
         # Use config values if provided, otherwise safe defaults
-        self._attr_native_min_value = float(entity_config.get("min", defaults["min"]))
-        self._attr_native_max_value = float(entity_config.get("max", defaults["max"]))
-        self._attr_native_step = float(entity_config.get("step", defaults["step"]))
+        def _limit(key: str) -> float:
+            try:
+                return float(entity_config[key])
+            except (KeyError, TypeError, ValueError):
+                return defaults[key]
+
+        self._attr_native_min_value = _limit("min")
+        self._attr_native_max_value = _limit("max")
+        self._attr_native_step = _limit("step")
+        if self._attr_native_step <= 0:
+            self._attr_native_step = defaults["step"]
         
         apply_common_entity_attributes(self, entity_config, hass=self.hass)
         set_readonly_protocol_settings(self, entity_config)
@@ -447,7 +504,7 @@ class ProtocolWizardNumberBase(CoordinatorEntity, NumberEntity):
     
     @property
     def native_value(self):
-        return self.coordinator.data.get(self._key)
+        return (self.coordinator.data or {}).get(self._key)
 
     @property
     def native_min_value(self) -> float:
@@ -459,7 +516,8 @@ class ProtocolWizardNumberBase(CoordinatorEntity, NumberEntity):
 
     @property
     def native_step(self) -> float | None:
-        return self._config.get("step", 1.0)
+        # Configured step, else the default for the data type (0.1 for floats)
+        return self._attr_native_step
 
     @property
     def mode(self) -> NumberMode:
@@ -493,10 +551,9 @@ class ProtocolWizardNumberBase(CoordinatorEntity, NumberEntity):
             entity_config=self._config,
         )
         
-        if success:
-            await self.coordinator.async_request_refresh()
-        else:
-            _LOGGER.error("Failed to write value to %s", self._config.get("name"))
+        if not success:
+            raise HomeAssistantError(f"Failed to write value to {self._config.get('name')}")
+        await self.coordinator.async_request_refresh()
 
 class ProtocolWizardSwitchBase(CoordinatorEntity, SwitchEntity):
     """Protocol-agnostic switch entity (for coils or switch_options)."""
@@ -538,12 +595,28 @@ class ProtocolWizardSwitchBase(CoordinatorEntity, SwitchEntity):
         self._use_switch_options = self._on_value is not None and self._off_value is not None
 
     @property
-    def is_on(self) -> bool:
+    def is_on(self) -> bool | None:
         """Return true if switch is on."""
-        value = self.coordinator.data.get(self._key)
+        value = (self.coordinator.data or {}).get(self._key)
+        if value is None:
+            return None
         if self._use_switch_options:
             return str(value) == str(self._on_value)
         return bool(value)
+
+    async def _async_write(self, write_value) -> None:
+        """Write a value and refresh, reporting a failed write to the user."""
+        if self._config.get("rw") not in ("write", "rw"):
+            raise HomeAssistantError(f"{self._config.get('name')} is read-only")
+
+        success = await self.coordinator.async_write_entity(
+            address=str(self._config["address"]),
+            value=write_value,
+            entity_config=self._config,
+        )
+        if not success:
+            raise HomeAssistantError(f"Failed to write value to {self._config.get('name')}")
+        await self.coordinator.async_request_refresh()
 
     async def async_turn_on(self, **kwargs) -> None:
         """Turn the switch on."""
@@ -560,12 +633,7 @@ class ProtocolWizardSwitchBase(CoordinatorEntity, SwitchEntity):
         else:
             write_value = True
 
-        await self.coordinator.async_write_entity(
-            address=str(self._config["address"]),
-            value=write_value,
-            entity_config=self._config,
-        )
-        await self.coordinator.async_request_refresh()
+        await self._async_write(write_value)
 
     async def async_turn_off(self, **kwargs) -> None:
         """Turn the switch off."""
@@ -582,12 +650,7 @@ class ProtocolWizardSwitchBase(CoordinatorEntity, SwitchEntity):
         else:
             write_value = False
 
-        await self.coordinator.async_write_entity(
-            address=str(self._config["address"]),
-            value=write_value,
-            entity_config=self._config,
-        )
-        await self.coordinator.async_request_refresh()
+        await self._async_write(write_value)
 
 class ProtocolWizardSelectBase(CoordinatorEntity, SelectEntity):
     """Protocol-agnostic select entity."""
@@ -653,7 +716,7 @@ class ProtocolWizardSelectBase(CoordinatorEntity, SelectEntity):
 
     @property
     def current_option(self):
-        raw = self.coordinator.data.get(self._key)
+        raw = (self.coordinator.data or {}).get(self._key)
         if raw is None:
             return None
 
@@ -740,15 +803,15 @@ class ProtocolWizardSelectBase(CoordinatorEntity, SelectEntity):
                 entity_config=self._config,
             )
     
-            if success:
-                await self.coordinator.async_request_refresh()
-            else:
-                _LOGGER.error("Failed to write value to %s", self._config.get("name"))
-    
         except Exception as err:
-            _LOGGER.error("Error in async_select_option: %s", err)
-            import traceback
-            traceback.print_exc()
+            _LOGGER.debug("Error in async_select_option", exc_info=True)
+            raise HomeAssistantError(
+                f"Failed to write value to {self._config.get('name')}: {err}"
+            ) from err
+
+        if not success:
+            raise HomeAssistantError(f"Failed to write value to {self._config.get('name')}")
+        await self.coordinator.async_request_refresh()
 
 class ProtocolWizardHubEntity(CoordinatorEntity, SensorEntity):
     """Hub status entity - shows connection state."""
@@ -796,6 +859,11 @@ class ProtocolWizardHubEntity(CoordinatorEntity, SensorEntity):
         }
 
     @property
+    def available(self) -> bool:
+        # Always available: this entity is what reports a lost connection
+        return True
+
+    @property
     def native_value(self):
         try:
             return "connected" if self.coordinator.client.is_connected else "disconnected"
@@ -826,6 +894,10 @@ class ModbusSlaveIdEntity(CoordinatorEntity, SensorEntity):
         self._attr_suggested_object_id = f"slave_{slave_id}_slave_id"
         self._attr_device_info = device_info
         self._slave_id = slave_id
+
+    @property
+    def available(self) -> bool:
+        return True  # Static configuration info
 
     @property
     def native_value(self):
@@ -880,13 +952,17 @@ class ModbusConnectionInfoEntity(CoordinatorEntity, SensorEntity):
             self._attr_icon = "mdi:ethernet"
             host = entry.data.get("host", "unknown")
             port = entry.data.get("port", 502)
-            ip_type = entry.data.get("ip", "TCP")
+            ip_type = str(entry.data.get(CONF_IP) or "tcp").upper()
             self._connection_info = f"{host}:{port} ({ip_type})"
             self._attr_extra_state_attributes = {
                 "connection_type": ip_type.lower(),
                 "host": host,
                 "port": port,
             }
+
+    @property
+    def available(self) -> bool:
+        return True  # Static configuration info
 
     @property
     def native_value(self):

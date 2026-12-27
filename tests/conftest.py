@@ -26,6 +26,7 @@ _MODULES_TO_STUB = [
     "homeassistant.helpers.device_registry",
     "homeassistant.helpers.dispatcher",
     "homeassistant.helpers.service",
+    "homeassistant.helpers.config_validation",
     "homeassistant.components",
     "homeassistant.components.sensor",
     "homeassistant.components.number",
@@ -41,11 +42,14 @@ _MODULES_TO_STUB = [
     "pysnmp.hlapi",
     "pysnmp.hlapi.v3arch",
     "pysnmp.hlapi.v3arch.asyncio",
+    "pysnmp.proto",
+    "pysnmp.proto.rfc1902",
     "paho",
     "paho.mqtt",
     "paho.mqtt.client",
     "bacpypes3",
     "bacpypes3.app",
+    "bacpypes3.apdu",
     "bacpypes3.primitivedata",
     "bacpypes3.basetypes",
     "bacpypes3.pdu",
@@ -96,6 +100,8 @@ def _install_stubs():
             self.data = {}
             self.last_update_success = True
             self.config_entry = kwargs.get("config_entry")
+
+            self.update_interval = kwargs.get("update_interval")
 
         async def async_request_refresh(self):
             pass
@@ -164,10 +170,39 @@ def _install_stubs():
     # SupportsResponse
     sys.modules["homeassistant.helpers.service"].SupportsResponse = MagicMock()
 
-    # HomeAssistantError
-    sys.modules["homeassistant.exceptions"].HomeAssistantError = type(
-        "HomeAssistantError", (Exception,), {}
+    # Exceptions must be real classes: the code raises and catches them
+    ha_error = type("HomeAssistantError", (Exception,), {})
+    sys.modules["homeassistant.exceptions"].HomeAssistantError = ha_error
+    sys.modules["homeassistant.exceptions"].ConfigEntryNotReady = type(
+        "ConfigEntryNotReady", (ha_error,), {}
     )
+
+    class _Unauthorized(ha_error):
+        def __init__(self, context=None, **kwargs):
+            super().__init__("Unauthorized")
+            self.context = context
+
+    sys.modules["homeassistant.exceptions"].Unauthorized = _Unauthorized
+    sys.modules["homeassistant.helpers.update_coordinator"].UpdateFailed = type(
+        "UpdateFailed", (ha_error,), {}
+    )
+
+    # A device's error reply. As in bacpypes3 it derives from BaseException
+    # (not Exception!) and is either returned or raised by a request.
+    sys.modules["bacpypes3.apdu"].ErrorRejectAbortNack = type(
+        "ErrorRejectAbortNack", (BaseException,), {}
+    )
+
+    # pysnmp value types are used as classes in a lookup table
+    for type_name in (
+        "Counter32", "Counter64", "Gauge32", "Integer32", "IpAddress",
+        "ObjectIdentifier", "OctetString", "TimeTicks",
+    ):
+        setattr(
+            sys.modules["pysnmp.proto.rfc1902"],
+            type_name,
+            type(type_name, (), {"__init__": lambda self, value=None: setattr(self, "value", value)}),
+        )
 
 
 # Install stubs at import time so conftest and test modules can import project code.

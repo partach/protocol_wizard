@@ -6,6 +6,7 @@ CONF_BROKER = "broker"
 CONF_USERNAME = "username"
 CONF_PASSWORD = "password"
 CONF_CLIENT_ID = "client_id"
+CONF_TLS = "tls"
 
 # Default values
 DEFAULT_PORT = 1883

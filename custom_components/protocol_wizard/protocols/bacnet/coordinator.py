@@ -9,6 +9,7 @@ from .. import ProtocolRegistry
 from ...protocols.base import BaseProtocolCoordinator
 from homeassistant.core import HomeAssistant
 from homeassistant.config_entries import ConfigEntry
+from homeassistant.helpers.update_coordinator import UpdateFailed
 from .const import parse_bacnet_address, entity_key
 from .client import BACnetClient
 from ...const import CONF_ENTITIES, CONF_PROTOCOL_BACNET, CONF_BACNET_DEVICES
@@ -35,6 +36,38 @@ class BACnetCoordinator(BaseProtocolCoordinator):
         )
         self.protocol_name = CONF_PROTOCOL_BACNET
         self._lock = asyncio.Lock()
+
+    def _configured_entities(self) -> list[dict]:
+        """Entities configured for this coordinator's BACnet device."""
+        bacnet_devices = self.my_config_entry.options.get(CONF_BACNET_DEVICES, [])
+
+        if bacnet_devices and hasattr(self, 'device_index'):
+            # Multi-device mode: get entities from this device
+            device_index = self.device_index
+            if device_index < len(bacnet_devices):
+                return bacnet_devices[device_index].get('entities', [])
+            _LOGGER.warning("[BACnet] Device index %d out of range (total: %d)",
+                           device_index, len(bacnet_devices))
+            return []
+
+        # Fallback to old structure for backward compatibility
+        return self.my_config_entry.options.get(CONF_ENTITIES, [])
+
+    @staticmethod
+    def _write_priority(entity_config: dict) -> int:
+        """BACnet write priority (1-16) for an entity, default 8.
+
+        The options flow stores it as "write_priority"; the write service and
+        older configurations use "priority".
+        """
+        priority = entity_config.get("write_priority")
+        if priority in (None, ""):
+            priority = entity_config.get("priority")
+        try:
+            priority = int(priority)
+        except (TypeError, ValueError):
+            return 8
+        return priority if 1 <= priority <= 16 else 8
     
     async def async_read_entity(
         self,
@@ -131,7 +164,7 @@ class BACnetCoordinator(BaseProtocolCoordinator):
             write_value = self._encode_value(value, entity_config)
 
             # Write to BACnet device (default priority 8)
-            priority = entity_config.get("priority", 8)
+            priority = self._write_priority(entity_config)
             _LOGGER.debug("Calling write_property: %s,%s.%s = %s (priority %d)",
                          object_type, instance, property_name, write_value, priority)
 
@@ -158,8 +191,7 @@ class BACnetCoordinator(BaseProtocolCoordinator):
 
         except Exception as err:
             _LOGGER.error("Write error for entity %s: %s", entity_config.get("name"), err)
-            import traceback
-            _LOGGER.error(traceback.format_exc())
+            _LOGGER.debug("BACnet write traceback", exc_info=True)
             return False
     
     
@@ -234,33 +266,14 @@ class BACnetCoordinator(BaseProtocolCoordinator):
         Returns:
             Dict of entity data keyed by entity name
         """
-        # Check connection
+        # Check connection. Raising marks the entities unavailable instead of "unknown"
         if not await self._async_connect():
-            _LOGGER.warning("[BACnet] Could not connect to device — skipping update")
-            return {}
-        
-        # Get entities from config (multi-device structure)
-        bacnet_devices = self.my_config_entry.options.get(CONF_BACNET_DEVICES, [])
-        _LOGGER.debug("[BACnet] _async_update_data: has device_index=%s, bacnet_devices count=%d",
-                     hasattr(self, 'device_index'), len(bacnet_devices))
+            raise UpdateFailed("Could not open the BACnet network connection")
 
-        if bacnet_devices and hasattr(self, 'device_index'):
-            # Multi-device mode: get entities from this device
-            device_index = self.device_index
-            if device_index < len(bacnet_devices):
-                entities = bacnet_devices[device_index].get('entities', [])
-                _LOGGER.debug("[BACnet] Loaded %d entities from device_index %d", len(entities), device_index)
-            else:
-                _LOGGER.warning("[BACnet] Device index %d out of range (total: %d)",
-                               device_index, len(bacnet_devices))
-                entities = []
-        else:
-            # Fallback to old structure for backward compatibility
-            entities = self.my_config_entry.options.get(CONF_ENTITIES, [])
-            _LOGGER.debug("[BACnet] Fallback: loaded %d entities from CONF_ENTITIES", len(entities))
+        entities = self._configured_entities()
 
         if not entities:
-            _LOGGER.warning("[BACnet] No entities configured for this device")
+            _LOGGER.debug("[BACnet] No entities configured for this device")
             return {}
 
         new_data = {}
@@ -342,6 +355,11 @@ class BACnetCoordinator(BaseProtocolCoordinator):
                     )
                     failed_count += 1
                     consecutive_failures += 1
+
+        if not new_data and failed_count > 0:
+            raise UpdateFailed(
+                f"No response from BACnet device ({failed_count} of {len(entities)} reads failed)"
+            )
 
         # Log summary
         if failed_count > 0:
@@ -435,32 +453,6 @@ class BACnetCoordinator(BaseProtocolCoordinator):
         return value
     
     
-    def _format_value(self, decoded_value: Any, entity_config: dict) -> Any:
-        """
-        Format decoded value with format string.
-        
-        Args:
-            decoded_value: Decoded value
-            entity_config: Entity configuration dict
-        
-        Returns:
-            Formatted value
-        """
-        format_str = entity_config.get("format", "")
-        
-        if format_str and isinstance(decoded_value, (int, float)):
-            try:
-                return format_str.format(decoded_value)
-            except (ValueError, KeyError) as err:
-                _LOGGER.warning(
-                    "Format string error for %s: %s",
-                    entity_config.get("name"),
-                    err
-                )
-        
-        return decoded_value
-    
-    
     # ----------------------------------------------------------------
     # Write Support
     # ----------------------------------------------------------------
@@ -469,112 +461,45 @@ class BACnetCoordinator(BaseProtocolCoordinator):
         self,
         entity_name: str,
         value: Any,
-        priority: int = 8
+        priority: int | None = None
     ) -> bool:
         """
-        Write value to BACnet entity.
-        
+        Write value to a configured BACnet entity, looked up by name.
+
         Args:
             entity_name: Name of entity to write
             value: Value to write
-            priority: BACnet write priority (1-16, default 8)
-        
+            priority: BACnet write priority (1-16); defaults to the entity's own
+
         Returns:
             True if write successful, False otherwise
         """
-        # Find entity config
-        entities = self.my_config_entry.options.get(CONF_ENTITIES, [])
-        entity_config = None
-        
-        for entity in entities:
-            if entity.get("name") == entity_name:
-                entity_config = entity
-                break
-        
+        entity_config = next(
+            (e for e in self._configured_entities() if e.get("name") == entity_name),
+            None,
+        )
+
         if not entity_config:
             _LOGGER.error("Entity %s not found", entity_name)
             return False
-        
+
         # Check if entity is writable
         rw = entity_config.get("rw", "read")
         if rw not in ("write", "rw"):
             _LOGGER.error("Entity %s is not writable (rw=%s)", entity_name, rw)
             return False
-        
-        try:
-            # Parse address
-            address = entity_config.get("address")
-            object_type, instance, property_name = parse_bacnet_address(address)
-            
-            # Reverse scale/offset for numeric values
-            write_value = value
-            data_type = entity_config.get("data_type", "float")
-            
-            if isinstance(value, (int, float)) and data_type != "boolean":
-                offset = float(entity_config.get("offset", 0.0))
-                scale = float(entity_config.get("scale", 1.0))
-                
-                # Reverse: (value - offset) / scale
-                if offset != 0.0:
-                    write_value = write_value - offset
-                if scale != 1.0 and scale != 0:
-                    write_value = write_value / scale
-            
-            # Type conversion
-            if data_type == "integer":
-                write_value = int(write_value)
-            elif data_type == "float":
-                write_value = float(write_value)
-            elif data_type == "boolean":
-                write_value = bool(write_value)
-            elif data_type == "string":
-                write_value = str(write_value)
-            
-            # Write to BACnet device
-            success = await self.client.write_property(
-                object_type,
-                instance,
-                property_name,
-                write_value,
-                priority
-            )
-            
-            if success:
-                _LOGGER.info(
-                    "Wrote %s to %s (priority %d)",
-                    write_value,
-                    entity_name,
-                    priority
-                )
-                
-                # Trigger immediate update to reflect change
-                await self.async_request_refresh()
-            else:
-                _LOGGER.error("Write failed for %s", entity_name)
-            
-            return success
-        
-        except ValueError as err:
-            _LOGGER.error("Invalid address for entity %s: %s", entity_name, err)
-            return False
-        
-        except Exception as err:
-            _LOGGER.error("Write error for entity %s: %s", entity_name, err)
-            return False
-    
-    
-    # ----------------------------------------------------------------
-    # Utility Methods
-    # ----------------------------------------------------------------
-    
-    def _entity_key(self, name: str) -> str:
-        """
-        Generate consistent key from entity name.
-        
-        Args:
-            name: Entity name
-        
-        Returns:
-            Lowercase key with underscores
-        """
-        return entity_key(name)
+
+        if priority is not None:
+            entity_config = {**entity_config, "write_priority": priority}
+
+        success = await self.async_write_entity(
+            address=entity_config.get("address"),
+            value=value,
+            entity_config=entity_config,
+        )
+
+        if success:
+            # Trigger immediate update to reflect change
+            await self.async_request_refresh()
+
+        return success

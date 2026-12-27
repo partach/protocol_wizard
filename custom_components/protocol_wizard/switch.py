@@ -28,6 +28,14 @@ class SwitchManager(BaseEntityManager):
         if entity_config.get("options"):
             return False
 
+        # Writable BACnet binary objects (written as active/inactive)
+        if (
+            is_writable
+            and getattr(getattr(self, "coordinator", None), "protocol_name", None) == "bacnet"
+            and str(entity_config.get("data_type", "")).lower() == "boolean"
+        ):
+            return True
+
         # For coils without options
         reg_type = entity_config.get("register_type", "holding").lower()
         return reg_type == "coil" and is_writable

@@ -17,12 +17,19 @@ try:
     from bacpypes3.primitivedata import ObjectIdentifier
     from bacpypes3.basetypes import PropertyIdentifier
     from bacpypes3.pdu import Address, LocalBroadcast
+    from bacpypes3.apdu import ErrorRejectAbortNack
 #    from bacpypes3.argparse import SimpleArgumentParser, create_log_handler
     import ipaddress
     HAS_BACPYPES3 = True
 except ImportError:
     HAS_BACPYPES3 = False
+    ErrorRejectAbortNack = ()  # nothing to catch / match without the library
     _LOGGER.error("bacpypes3 library not installed")
+
+# A device's error / reject / abort reply reaches us in one of two ways: bacpypes3
+# either returns it or raises it. It derives from BaseException, so a plain
+# "except Exception" does NOT catch it - it must be caught by name, or it would
+# take down the whole update cycle.
 
 async def get_my_network_summary(hass):
     
@@ -88,6 +95,49 @@ def calculate_broadcast_address(ip_with_subnet):
 
 
 
+# One bacpypes3 application (one UDP socket on port 47808) is shared by every
+# BACnet client in this process: all hubs, plus the config flow's discovery and
+# connection test. A second application could not bind the same port.
+_SHARED_APP: Optional["Application"] = None
+_SHARED_APP_USERS: set[int] = set()
+_SHARED_APP_LOCK = asyncio.Lock()
+
+
+async def _close_app(app) -> None:
+    """Close a bacpypes3 application and release its sockets."""
+    try:
+        # Close link layers first to release sockets
+        if hasattr(app, 'link_layers'):
+            for port_id, link_layer in app.link_layers.items():
+                try:
+                    if hasattr(link_layer, 'close'):
+                        if asyncio.iscoroutinefunction(link_layer.close):
+                            await link_layer.close()
+                        else:
+                            link_layer.close()
+                except Exception as err:
+                    _LOGGER.debug("Error closing link layer %s: %s", port_id, err)
+
+        # Close the application
+        if hasattr(app, 'close'):
+            close_method = app.close
+            if asyncio.iscoroutinefunction(close_method):
+                await close_method()
+            else:
+                close_method()
+        elif hasattr(app, 'stop'):
+            stop_method = app.stop
+            if asyncio.iscoroutinefunction(stop_method):
+                await stop_method()
+            else:
+                stop_method()
+
+        _LOGGER.debug("BACnet application closed")
+
+    except Exception as err:
+        _LOGGER.error("Error disconnecting BACnet: %s", err)
+
+
 class BACnetClientApp(Application):
     """BACnet client application following bacpypes3 patterns."""
 
@@ -117,111 +167,154 @@ class BACnetClient:
         self.network_number = network_number
         self.app: Optional[Application] = None
         self._connected = False
+        # False after a request to the device went unanswered
+        self._reachable = True
         self.hass = hass
         self._bacpypeinstance = None
     
     async def _initialize_bacpypes3(self, hass: HomeAssistant):
         """Initialize bacpypes3 properly using from_args pattern."""
-        if not self._bacpypeinstance:
+        try:
+            from argparse import Namespace
+            import random
+    
+            source_ip = address_adapter = ip_to_use = self.host
+
             try:
-                from argparse import Namespace
-                import random
-        
-                source_ip = address_adapter = ip_to_use = self.host
+                address_adapter = await get_my_lan_ip_and_subnet(hass)
+            except Exception as err:
+                _LOGGER.warning("Error in getting adapter info: %s",  err)
+            try:
+                source_ip = await async_get_source_ip(hass)
+            except Exception as err:
+                _LOGGER.warning("Error in getting HA local IP info: %s",  err)
 
-                try:
-                    address_adapter = await get_my_lan_ip_and_subnet(hass)
-                except Exception as err:
-                    _LOGGER.warning("Error in getting adapter info: %s",  err)
-                try:
-                    source_ip = await async_get_source_ip(hass)
-                except Exception as err:
-                    _LOGGER.warning("Error in getting HA local IP info: %s",  err)
-
-                if self.host == "0.0.0.0": # Discovery mode - use actual IP
-                    if address_adapter and address_adapter[0]:
-                        ip_with_subnet = f"{address_adapter[0]}/{address_adapter[1]}"
-                        ip_to_use = ip_with_subnet
-                        # Calculate broadcast for potential future use
-                        _, _, _ = calculate_broadcast_address(ip_with_subnet)
-                    else:
-                        _LOGGER.error("Cannot use 0.0.0.0 - no network adapter found!")
-                        raise ValueError("Discovery requires valid network interface")
-
-                elif address_adapter[0]:
+            if self.host == "0.0.0.0": # Discovery mode - use actual IP
+                if address_adapter and address_adapter[0]:
                     ip_with_subnet = f"{address_adapter[0]}/{address_adapter[1]}"
                     ip_to_use = ip_with_subnet
-                    # Calculate broadcast for potential future use, but we don't need to store it
+                    # Calculate broadcast for potential future use
                     _, _, _ = calculate_broadcast_address(ip_with_subnet)
+                else:
+                    _LOGGER.error("Cannot use 0.0.0.0 - no network adapter found!")
+                    raise ValueError("Discovery requires valid network interface")
 
-                elif source_ip:
-                    ip_to_use = source_ip
-                    _LOGGER.warning("Using source_ip without subnet: %s (broadcast may not work!)", source_ip)
+            elif address_adapter and address_adapter[0]:
+                ip_with_subnet = f"{address_adapter[0]}/{address_adapter[1]}"
+                ip_to_use = ip_with_subnet
+                # Calculate broadcast for potential future use, but we don't need to store it
+                _, _, _ = calculate_broadcast_address(ip_with_subnet)
 
-                _LOGGER.debug("BACnet binding to address: %s", ip_to_use)
-                # Create a proper Namespace with required arguments
-                # CRITICAL: Specify the correct network address to use
-                # Use the actual HA IP address on the correct subnet
-                args = Namespace(
-                    # Required
-                    name="Protocol Wizard Client",
-                    instance=random.randint(100000, 999999),
-                    vendoridentifier=999,
-                    address=f"{ip_to_use}",
-                    network=self.network_number,
-                    
-                    # Optional
-                    foreign=None,
-                    ttl=30,
-                    bbmd=None,
-                    
-                    # Logging (set to None/False to avoid log handler issues)
-                    loggers=None,
-                    debug=None,
-                    color=None,
-                    route_aware=None,
-                )
+            elif source_ip:
+                ip_to_use = source_ip
+                _LOGGER.warning("Using source_ip without subnet: %s (broadcast may not work!)", source_ip)
+
+            _LOGGER.debug("BACnet binding to address: %s", ip_to_use)
+            # Create a proper Namespace with required arguments
+            # CRITICAL: Specify the correct network address to use
+            # Use the actual HA IP address on the correct subnet
+            args = Namespace(
+                # Required
+                name="Protocol Wizard Client",
+                instance=random.randint(100000, 999999),
+                vendoridentifier=999,
+                address=f"{ip_to_use}",
+                network=self.network_number,
                 
-                _LOGGER.debug("[BACnet] Creating application: instance=%s, address=%s, network=%s",
-                             args.instance, args.address, args.network)
-
-                theApp = Application.from_args(args)
-
-                # Log the actual binding info
-                if hasattr(theApp, 'nsap') and theApp.nsap:
-                    _LOGGER.debug("[BACnet] App NSAP adapters: %s", list(theApp.nsap.adapters.keys()) if hasattr(theApp.nsap, 'adapters') else 'N/A')
-                _LOGGER.debug("[BACnet] Application initialized successfully")
-
-                return theApp
+                # Optional
+                foreign=None,
+                ttl=30,
+                bbmd=None,
                 
-            except Exception as err:
-                _LOGGER.error("Failed to initialize bacpypes3: %s", err)
-                import traceback
-                traceback.print_exc()
-        
+                # Logging (set to None/False to avoid log handler issues)
+                loggers=None,
+                debug=None,
+                color=None,
+                route_aware=None,
+            )
+            
+            _LOGGER.debug("[BACnet] Creating application: instance=%s, address=%s, network=%s",
+                         args.instance, args.address, args.network)
+
+            theApp = Application.from_args(args)
+
+            # Log the actual binding info
+            if hasattr(theApp, 'nsap') and theApp.nsap:
+                _LOGGER.debug("[BACnet] App NSAP adapters: %s", list(theApp.nsap.adapters.keys()) if hasattr(theApp.nsap, 'adapters') else 'N/A')
+            _LOGGER.debug("[BACnet] Application initialized successfully")
+
+            return theApp
+            
+        except Exception as err:
+            _LOGGER.error("Failed to initialize bacpypes3: %s", err)
+            _LOGGER.debug("bacpypes3 initialization traceback", exc_info=True)
+
         return None
     
     async def connect(self) -> bool:
-        """Connect to BACnet network."""
+        """Attach to the shared BACnet application, creating it if needed.
+
+        This only opens the local BACnet/IP socket; use probe() to check that
+        the device itself answers.
+        """
+        global _SHARED_APP
+
         try:
             _LOGGER.debug("[BACnet] Connecting to device %s:%s (device_id=%s)",
                          self.host, self.port, self.device_id)
 
-            self._bacpypeinstance = await self._initialize_bacpypes3(self.hass)
+            async with _SHARED_APP_LOCK:
+                if _SHARED_APP is None:
+                    _SHARED_APP = await self._initialize_bacpypes3(self.hass)
 
-            if self._bacpypeinstance is None:
-                _LOGGER.error("[BACnet] Failed to create BACnet application")
-                return False
+                if _SHARED_APP is None:
+                    _LOGGER.error("[BACnet] Failed to create BACnet application")
+                    return False
 
-            self.app = self._bacpypeinstance
-            self._connected = True
+                _SHARED_APP_USERS.add(id(self))
+                self._bacpypeinstance = _SHARED_APP
+                self.app = _SHARED_APP
+                self._connected = True
+                self._reachable = True
+
             _LOGGER.debug("[BACnet] Connected successfully, app=%s", type(self.app).__name__)
             return True
 
         except Exception as err:
             _LOGGER.error("[BACnet] Connection failed: %s", err)
-            import traceback
-            traceback.print_exc()
+            _LOGGER.debug("BACnet connection traceback", exc_info=True)
+            return False
+
+    async def probe(self, timeout: float = 5.0) -> bool:
+        """Return True if the device answers a request at all.
+
+        An error reply (for example for a wrong device instance) still shows
+        that something is listening at the address.
+        """
+        if not self._connected or not self.app:
+            return False
+
+        try:
+            instance = self.device_id if self.device_id is not None else 4194303
+            await asyncio.wait_for(
+                self.app.read_property(
+                    address=Address(f"{self.host}:{self.port}"),
+                    objid=ObjectIdentifier(f"device,{instance}"),
+                    prop=PropertyIdentifier("objectIdentifier"),
+                ),
+                timeout=timeout,
+            )
+            self._reachable = True
+            return True
+        except ErrorRejectAbortNack:
+            # An error reply is still a reply: something BACnet lives there
+            self._reachable = True
+            return True
+        except asyncio.TimeoutError:
+            self._reachable = False
+            return False
+        except Exception as err:
+            _LOGGER.debug("[BACnet] Probe of %s:%s failed: %s", self.host, self.port, err)
             return False
     
     
@@ -360,18 +453,31 @@ class BACnetClient:
                     ),
                     timeout=5.0
                 )
+                self._reachable = True
+
+                # An error/reject/abort reply that was returned
+                if isinstance(result, ErrorRejectAbortNack):
+                    _LOGGER.debug("[BACnet] Device refused read of %s.%s: %s", object_id, property_name, result)
+                    return None
+
                 _LOGGER.debug("[BACnet] Read result: %s = %s (type: %s)", object_id, result, type(result).__name__)
                 return result
 
+            except ErrorRejectAbortNack as err:
+                # ... or raised. The device answered, it just has no such value.
+                self._reachable = True
+                _LOGGER.debug("[BACnet] Device refused read of %s.%s: %s", object_id, property_name, err)
+                return None
+
             except asyncio.TimeoutError:
-                _LOGGER.warning("[BACnet] Read timed out after 5s - no response from %s for %s", device_address, object_id)
+                self._reachable = False
+                _LOGGER.debug("[BACnet] Read timed out after 5s - no response from %s for %s", device_address, object_id)
                 return None
         
         except Exception as err:
             _LOGGER.error("Read failed for %s:%s.%s: %s", 
                          object_type, object_instance, property_name, err)
-            import traceback
-            traceback.print_exc()
+            _LOGGER.debug("BACnet read traceback", exc_info=True)
             return None
     
     
@@ -393,65 +499,69 @@ class BACnetClient:
             device_address = Address(f"{self.host}:{self.port}")
             prop_id = PropertyIdentifier(property_name)
 
-            await self.app.write_property(
-                address=device_address,
-                objid=object_id,
-                prop=prop_id,
-                value=value,
-                priority=priority
+            result = await asyncio.wait_for(
+                self.app.write_property(
+                    address=device_address,
+                    objid=object_id,
+                    prop=prop_id,
+                    value=value,
+                    priority=priority
+                ),
+                timeout=10.0,
             )
+
+            # An error/reject/abort reply that was returned
+            if isinstance(result, ErrorRejectAbortNack):
+                _LOGGER.error("Device refused write to %s:%s.%s: %s",
+                              object_type, object_instance, property_name, result)
+                return False
 
             _LOGGER.debug("Wrote %s to %s:%s.%s", value, object_type, object_instance, property_name)
             return True
-        
+
+        except ErrorRejectAbortNack as err:
+            # ... or raised
+            _LOGGER.error("Device refused write to %s:%s.%s: %s",
+                          object_type, object_instance, property_name, err)
+            return False
+
+        except asyncio.TimeoutError:
+            _LOGGER.error("Write to %s:%s.%s timed out - no response from the device",
+                          object_type, object_instance, property_name)
+            return False
+
         except Exception as err:
             _LOGGER.error("Write failed for %s:%s.%s: %s", 
-                         object_type, object_instance, property_name, err)
-            import traceback
-            traceback.print_exc()
+                         object_type, object_instance, property_name, err or type(err).__name__)
+            _LOGGER.debug("BACnet write traceback", exc_info=True)
             return False
     
     
     async def disconnect(self):
-        """Disconnect from BACnet network."""
-        if self.app:
-            try:
-                # Close link layers first to release sockets
-                if hasattr(self.app, 'link_layers'):
-                    for port_id, link_layer in self.app.link_layers.items():
-                        try:
-                            if hasattr(link_layer, 'close'):
-                                if asyncio.iscoroutinefunction(link_layer.close):
-                                    await link_layer.close()
-                                else:
-                                    link_layer.close()
-                        except Exception as err:
-                            _LOGGER.debug("Error closing link layer %s: %s", port_id, err)
+        """Detach from the BACnet network.
 
-                # Close the application
-                if hasattr(self.app, 'close'):
-                    close_method = self.app.close
-                    if asyncio.iscoroutinefunction(close_method):
-                        await close_method()
-                    else:
-                        close_method()
-                elif hasattr(self.app, 'stop'):
-                    stop_method = self.app.stop
-                    if asyncio.iscoroutinefunction(stop_method):
-                        await stop_method()
-                    else:
-                        stop_method()
+        The shared application (and its UDP socket) is closed once the last
+        client has disconnected.
+        """
+        global _SHARED_APP
 
-                _LOGGER.debug("BACnet disconnected")
-
-            except Exception as err:
-                _LOGGER.error("Error disconnecting BACnet: %s", err)
-            finally:
-                self.app = None
-                self._bacpypeinstance = None
-                self._connected = False
-        else:
+        async with _SHARED_APP_LOCK:
+            _SHARED_APP_USERS.discard(id(self))
+            app = self.app
+            self.app = None
+            self._bacpypeinstance = None
             self._connected = False
+
+            if app is None:
+                return
+
+            if app is _SHARED_APP:
+                if _SHARED_APP_USERS:
+                    _LOGGER.debug("BACnet application still used by %d client(s)", len(_SHARED_APP_USERS))
+                    return
+                _SHARED_APP = None
+
+            await _close_app(app)
     
     
     @property
@@ -461,5 +571,5 @@ class BACnetClient:
     
     @property
     def is_connected(self) -> bool:
-        """Alias for connected property (for compatibility)."""
-        return self._connected
+        """True while attached to the network and the device is answering."""
+        return self._connected and self._reachable

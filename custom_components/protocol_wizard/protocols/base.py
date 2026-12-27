@@ -7,6 +7,8 @@
 from __future__ import annotations
 
 import logging
+import re
+import string
 from abc import ABC, abstractmethod
 from typing import Any
 from datetime import timedelta
@@ -17,10 +19,38 @@ from homeassistant.config_entries import ConfigEntry
 
 _LOGGER = logging.getLogger(__name__)
 
-# Reduce noise from pymodbus
-# Setting parent logger to CRITICAL to catch all sub-loggers
-logging.getLogger("pymodbus").setLevel(logging.CRITICAL)
-logging.getLogger("pymodbus.logging").setLevel(logging.CRITICAL)
+# Placeholders a user format string may reference.
+_FORMAT_FIELDS = frozenset({"", "0", "value", "d", "h", "m", "s", "upper", "lower"})
+# A format spec such as ".2f" or ">8". Kept short, and widths/precisions are
+# capped, so a format string (which may come from a shared template file) cannot
+# make a poll build an enormous string.
+_FORMAT_SPEC_MAX_LEN = 16
+_FORMAT_NUMBER_MAX = 64
+
+
+def is_safe_format(format_str: str) -> bool:
+    """Return True if a user format string only does plain value formatting.
+
+    Attribute access ("{value.__class__}"), indexing, nested fields and very
+    large widths are rejected.
+    """
+    try:
+        parsed = list(string.Formatter().parse(format_str))
+    except ValueError:
+        return False
+
+    for _literal, field_name, format_spec, _conversion in parsed:
+        if field_name is None:
+            continue
+        if field_name not in _FORMAT_FIELDS:
+            return False
+        spec = format_spec or ""
+        if len(spec) > _FORMAT_SPEC_MAX_LEN or "{" in spec or "}" in spec:
+            return False
+        if any(int(number) > _FORMAT_NUMBER_MAX for number in re.findall(r"\d+", spec)):
+            return False
+    return True
+
 
 class BaseProtocolClient(ABC):
     """Abstract base for protocol clients."""
@@ -118,24 +148,33 @@ class BaseProtocolCoordinator(DataUpdateCoordinator, ABC):
         pass
 
     def _format_value(self, value: Any, entity_config: dict) -> Any:
-        format_str = str(entity_config.get("format", "")).strip()
-        if not format_str:
+        """Apply the entity's optional format string to a decoded value.
+
+        Supported placeholders: {value} (or a bare {} / {:.1f}), {d} {h} {m} {s}
+        for a number of seconds, and {upper} / {lower} for text.
+        """
+        format_str = str(entity_config.get("format", "") or "").strip()
+        if not format_str or value is None:
             return value
-    
-        _LOGGER.debug(
-            "Formatting value %s with format '%s'", value, format_str
-        )
-    
+
+        if not is_safe_format(format_str):
+            _LOGGER.debug(
+                "Ignoring unsupported format '%s' for entity '%s'",
+                format_str,
+                entity_config.get("name"),
+            )
+            return value
+
         try:
             ctx = _SafeFormatDict(value=value)
-    
+
             # ---------- TRY NUMERIC ----------
             numeric = None
             try:
                 numeric = float(value)
             except (TypeError, ValueError):
                 pass
-    
+
             if numeric is not None:
                 total = int(numeric)
                 ctx.update({
@@ -144,20 +183,21 @@ class BaseProtocolCoordinator(DataUpdateCoordinator, ABC):
                     "m": (total % 3600) // 60,
                     "s": total % 60,
                 })
-    
+
             # ---------- STRING HELPERS ----------
             if isinstance(value, str):
                 ctx["upper"] = value.upper()
                 ctx["lower"] = value.lower()
-    
-            result = format_str.format_map(ctx)
-    
+
+            # vformat (rather than format_map) so "{}" / "{:.1f}" also work
+            result = string.Formatter().vformat(format_str, (value,), ctx)
+
             # Never leak format strings
             if "{" in result:
                 return value
-    
+
             return result
-    
+
         except Exception as err:
             _LOGGER.debug(
                 "Format error for entity '%s': %s",
@@ -166,7 +206,6 @@ class BaseProtocolCoordinator(DataUpdateCoordinator, ABC):
             )
             return value
 
-    
     @abstractmethod
     async def async_read_entity(
         self,

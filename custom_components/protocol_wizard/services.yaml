@@ -26,17 +26,15 @@ write_register:
 
     register_type:
       name: Register Type
-      description: Type of register to read. Use "auto" to try all types (recommended).
+      description: Type of register to write. Only holding registers and coils can be written; "auto" first checks what is at the address.
       required: false
-      default: auto
+      default: holding
       selector:
         select:
           options:
-            - auto
             - holding
-            - input
             - coil
-            - discrete
+            - auto
 
     data_type:
       name: Data Type
@@ -56,6 +54,23 @@ write_register:
               value: int32
             - label: Float 32-bit
               value: float32
+            - label: Unsigned 64-bit
+              value: uint64
+            - label: Signed 64-bit
+              value: int64
+            - label: Text (2 characters per register)
+              value: string
+
+    size:
+      name: Size
+      description: Number of registers for a text value (padded or cut to this length). Leave empty to use just enough for the text.
+      required: false
+      selector:
+        number:
+          min: 1
+          max: 125
+          step: 1
+          mode: box
 
     byte_order:
       name: Byte Order
@@ -126,6 +141,8 @@ read_register:
             - uint32
             - int32
             - float32
+            - uint64
+            - int64
             - string
     size:
       name: Size
@@ -134,7 +151,7 @@ read_register:
       selector:
         number:
           min: 1
-          max: 20
+          max: 125
           step: 1
           mode: box
     byte_order:
@@ -346,8 +363,8 @@ add_entity:
       required: false
       selector:
         number:
-          min: 1
-          max: 247
+          min: 0
+          max: 255
           step: 1
           mode: box
 
@@ -391,7 +408,7 @@ add_entity:
       selector:
         number:
           min: 1
-          max: 20
+          max: 125
           step: 1
           mode: box
     
@@ -652,29 +669,3 @@ write_bacnet:
       required: true
       selector:
         text:
-discover_bacnet:
-  name: Discover BACnet Devices
-  description: Scan the network for BACnet devices using Who-Is broadcast.
-  target:
-    entity:
-      integration: protocol_wizard
-  fields:
-    timeout:
-      name: Timeout
-      description: Discovery timeout in seconds (5-60).
-      required: false
-      default: 10
-      selector:
-        number:
-          min: 5
-          max: 60
-          step: 5
-    network_number:
-      name: Network Number
-      description: Optional BACnet network number to scan (leave empty for all).
-      required: false
-      selector:
-        number:
-          min: 0
-          max: 65534
-          mode: box

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import logging
 import asyncio
+import time
 from typing import Any
 
 from pymodbus.exceptions import ModbusIOException
@@ -13,11 +14,6 @@ from pymodbus.exceptions import ModbusIOException
 from ..base import BaseProtocolClient
 
 _LOGGER = logging.getLogger(__name__)
-# Reduce noise from pymodbus
-# Setting parent logger to CRITICAL to catch all sub-loggers
-logging.getLogger("pymodbus").setLevel(logging.CRITICAL)
-logging.getLogger("pymodbus.logging").setLevel(logging.CRITICAL)
-
 # Shared connection state - keyed by pymodbus client id
 # This ensures all ModbusClient wrappers sharing the same pymodbus client
 # see the same connection state
@@ -32,6 +28,7 @@ def _get_connection_state(pymodbus_client) -> dict:
             "failed": False,
             "reconnecting": False,
             "lock": asyncio.Lock(),  # Per-connection reconnection lock
+            "last_ok": {},  # slave_id -> time of its last successful request
         }
     return _CONNECTION_STATE[client_id]
 
@@ -67,8 +64,9 @@ class ModbusClient(BaseProtocolClient):
     async def disconnect(self) -> None:
         """Close connection."""
         try:
-            if self._client.connected:
-                self._client.close()
+            # Always close: this also stops pymodbus' background reconnect
+            # attempts when the device is not reachable.
+            self._client.close()
             self._conn_state["failed"] = False
         except Exception as err:
             _LOGGER.debug("Error closing Modbus client: %s", err)
@@ -151,7 +149,7 @@ class ModbusClient(BaseProtocolClient):
                 return None
 
             # Success - mark connection as healthy (shared state)
-            self._conn_state["failed"] = False
+            self.mark_success()
 
             # Return registers or bits depending on type
             if reg_type in ("coil", "discrete"):
@@ -209,7 +207,7 @@ class ModbusClient(BaseProtocolClient):
 
             success = not result.isError()
             if success:
-                self._conn_state["failed"] = False
+                self.mark_success()
             return success
 
         except ModbusIOException as err:
@@ -222,6 +220,22 @@ class ModbusClient(BaseProtocolClient):
                          address, self.slave_id, err)
             self._conn_state["failed"] = True
             return False
+
+    def mark_success(self) -> None:
+        """Record that this slave just answered on the shared connection."""
+        self._conn_state["failed"] = False
+        self._conn_state.setdefault("last_ok", {})[self.slave_id] = time.monotonic()
+
+    def other_slave_recently_ok(self, window: float) -> bool:
+        """True if another slave on this connection answered within `window` seconds.
+
+        Then the connection itself is fine and only this slave is not answering.
+        """
+        now = time.monotonic()
+        return any(
+            slave_id != self.slave_id and now - seen <= window
+            for slave_id, seen in self._conn_state.get("last_ok", {}).items()
+        )
 
     @property
     def is_connected(self) -> bool:
