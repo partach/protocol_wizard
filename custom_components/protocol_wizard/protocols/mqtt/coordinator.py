@@ -10,6 +10,7 @@ import json
 
 from homeassistant.core import HomeAssistant
 from homeassistant.config_entries import ConfigEntry
+from homeassistant.helpers.update_coordinator import UpdateFailed
 
 from ..base import BaseProtocolCoordinator
 from .. import ProtocolRegistry
@@ -41,6 +42,8 @@ class MQTTCoordinator(BaseProtocolCoordinator):
         )
         self.protocol_name = CONF_PROTOCOL_MQTT
         self._lock = asyncio.Lock()
+        # Topics currently subscribed on behalf of entities
+        self._entity_topics: set[str] = set()
 
     async def _async_update_data(self) -> dict[str, Any]:
         """
@@ -49,28 +52,28 @@ class MQTTCoordinator(BaseProtocolCoordinator):
         Event-Driven: Just reads from cache, no waiting!
         Messages arrive continuously in background via _on_message callback.
         """
-        if not await self._async_connect():
-            _LOGGER.warning("[MQTT] Could not connect to broker")
-            return {}
-        
-        if not self.client.is_connected:
-            _LOGGER.debug("[MQTT] Client disconnected — skipping entity update")
-            return {}
-        
+        # Raising marks the entities unavailable instead of "unknown"
+        if not await self._async_connect() or not self.client.is_connected:
+            raise UpdateFailed("Not connected to the MQTT broker")
+
         entities = self.my_config_entry.options.get(CONF_ENTITIES, [])
-        if not entities:
-            return {}
 
         # Ensure all entity topics are subscribed (persistent, event-driven)
+        # and drop subscriptions that were only made for one-off reads
         await self._ensure_subscriptions(entities)
+
+        if not entities:
+            return {}
 
         new_data = {}
 
         # Just read from cache - instant, no waiting!
         for entity in entities:
+            topic = entity.get("address")
+            if not topic or not entity.get("name"):
+                continue
             key = topic_key(entity["name"])
-            topic = entity["address"]
-            
+
             try:
                 # Get cached value (instant!)
                 payload = self.client.get_cached_message(topic)
@@ -80,16 +83,16 @@ class MQTTCoordinator(BaseProtocolCoordinator):
                     continue
                 
                 # Check if this is a wildcard entity (dict response)
-                if isinstance(payload, dict):
+                if isinstance(payload, dict) and ('+' in topic or '#' in topic):
                     # Wildcard entity - store count as state, full data as attribute
                     new_data[key] = len(payload)  # State = count of topics
                     new_data[f"{key}_topics"] = list(payload.keys())  # Attribute = topic list
                     new_data[f"{key}_raw"] = payload  # Attribute = full data
                     _LOGGER.debug("Wildcard entity %s has %d topics", key, len(payload))
                 else:
-                    # Single topic - decode normally
+                    # Single topic - decode (incl. scale/offset) and format
                     decoded = self._decode_value(payload, entity)
-                    new_data[key] = decoded
+                    new_data[key] = self._format_value(decoded, entity)
                     # Store raw for debugging
                     new_data[f"{key}_raw"] = payload
                 
@@ -106,14 +109,42 @@ class MQTTCoordinator(BaseProtocolCoordinator):
     async def _ensure_subscriptions(self, entities: list[dict]) -> None:
         """
         Ensure all entity topics are subscribed (persistent, event-driven).
-        Subscriptions persist across coordinator polls.
+        Subscriptions persist across coordinator polls; topics no entity uses
+        any more are unsubscribed.
         """
-        topics = [entity["address"] for entity in entities]
-        for topic in topics:
-            # Subscribe if not already subscribed
+        wanted: dict[str, int] = {}
+        for entity in entities:
+            topic = entity.get("address")
+            if not topic:
+                continue
+            wanted[topic] = max(wanted.get(topic, 0), self._entity_qos(entity))
+
+        for topic, qos in wanted.items():
             # Client tracks subscriptions and caches messages automatically
-            await self.client.subscribe_persistent(topic)
-        
+            await self.client.subscribe_persistent(topic, qos=qos)
+
+        for topic in self._entity_topics - set(wanted):
+            await self.client.unsubscribe(topic)
+        self._entity_topics = set(wanted)
+
+        await self.client.prune_temporary(keep=self._entity_topics)
+
+    @staticmethod
+    def _entity_qos(entity_config: dict) -> int:
+        try:
+            return max(0, min(2, int(entity_config.get("qos") or 0)))
+        except (TypeError, ValueError):
+            return 0
+
+    @staticmethod
+    def _scale_offset(entity_config: dict) -> tuple[float, float]:
+        try:
+            scale = float(entity_config.get("scale", 1.0))
+            offset = float(entity_config.get("offset", 0.0))
+        except (TypeError, ValueError):
+            return 1.0, 0.0
+        return scale, offset
+
     def _expects_numeric(self, entity_config: dict) -> bool:
         return bool(
             entity_config.get("device_class")
@@ -122,12 +153,26 @@ class MQTTCoordinator(BaseProtocolCoordinator):
         
     def _decode_value(self, raw_value: Any, entity_config: dict) -> Any:
         """
-        Decode MQTT payload based on entity configuration.
+        Decode MQTT payload based on entity configuration, then apply the
+        entity's scale and offset to numeric results.
 
         Args:
             raw_value: Raw payload from MQTT (could be string, dict, list, etc.)
             entity_config: Entity configuration with data_type, format, etc.
         """
+        decoded = self._decode_payload(raw_value, entity_config)
+
+        if isinstance(decoded, (int, float)) and not isinstance(decoded, bool):
+            scale, offset = self._scale_offset(entity_config)
+            if scale != 1.0 or offset != 0.0:
+                decoded = decoded * scale + offset
+                if isinstance(decoded, float):
+                    decoded = round(decoded, 6)
+
+        return decoded
+
+    def _decode_payload(self, raw_value: Any, entity_config: dict) -> Any:
+        """Decode MQTT payload to the entity's data type (no scaling)."""
         data_type = entity_config.get("data_type", "string")
         expects_numeric = self._expects_numeric(entity_config)
 
@@ -358,11 +403,28 @@ class MQTTCoordinator(BaseProtocolCoordinator):
             return False
         
         try:
-            qos = kwargs.get("qos", 0)
-            retain = kwargs.get("retain", False)
+            # Explicit service arguments win; otherwise use the entity's own settings
+            qos = kwargs.get("qos")
+            if qos is None:
+                qos = self._entity_qos(entity_config)
+            retain = kwargs.get("retain")
+            if retain is None:
+                retain = bool(entity_config.get("retain", False))
             
             # Convert value if needed
             data_type = entity_config.get("data_type", "string")
+
+            # Reverse the entity's scale/offset for numeric payloads
+            if (
+                data_type in ("integer", "float")
+                and isinstance(value, (int, float))
+                and not isinstance(value, bool)
+            ):
+                scale, offset = self._scale_offset(entity_config)
+                if scale not in (0.0, 1.0) or offset != 0.0:
+                    value = (value - offset) / (scale or 1.0)
+                    if data_type == "integer":
+                        value = int(round(value))
             
             if data_type == "json" and not isinstance(value, str):
                 # Assume it's already a dict/list

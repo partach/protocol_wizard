@@ -4,6 +4,7 @@
 """Options flow for Protocol Wizard – fully protocol-agnostic."""
 from __future__ import annotations
 
+import copy
 import logging
 import json
 from datetime import timedelta
@@ -33,9 +34,42 @@ from .const import (
     CONF_REGISTER_TYPE,
     CONF_SLAVES,
     CONF_BACNET_DEVICES,
+    DEFAULT_UPDATE_INTERVAL,
 )
+from .protocols.base import is_safe_format
+from .protocols.modbus.const import CONF_DETECTED_REGISTER_TYPE, MAX_REGISTER_COUNT
 
 _LOGGER = logging.getLogger(__name__)
+
+
+def _name_key(name) -> str:
+    """Key an entity's value is stored under (must match the entity managers)."""
+    return str(name or "").lower().strip().replace(" ", "_")
+
+
+def _optional_number(key: str, defaults: dict):
+    """Optional numeric field that is only pre-filled when a value is stored.
+
+    Left empty, the key is not stored and the entity falls back to limits that
+    fit its data type. The stored value is a *suggested* value, not a default:
+    with a default, Home Assistant puts the old value back when the user
+    empties the field, so it could never be cleared.
+    """
+    if defaults.get(key) is not None:
+        return vol.Optional(key, description={"suggested_value": defaults[key]})
+    return vol.Optional(key)
+
+
+# Optional text fields the user must be able to empty again when editing
+_CLEARABLE_TEXT_FIELDS = ("format", "icon", "unit", "options")
+
+
+def _optional_text(key: str, defaults: dict):
+    """Optional text field, pre-filled with the stored value (see above)."""
+    value = defaults.get(key)
+    if isinstance(value, str) and value.strip():
+        return vol.Optional(key, description={"suggested_value": value})
+    return vol.Optional(key)
 
 
 # ============================================================================
@@ -130,6 +164,9 @@ class ProtocolWizardOptionsFlow(config_entries.OptionsFlow):
                     if self._entities:
                         menu_options["list_entities"] = f"Entities ({len(self._entities)})"
                         menu_options["edit_entity"] = "Edit entity (quick)"
+            elif CONF_SLAVES in self._config_entry.options:
+                # Slave list exists but is empty: the only useful action is adding one
+                menu_options["select_slave"] = "Manage Slaves (no slaves, add one)"
             else:
                 # No slaves - backward compat mode
                 menu_options["add_entity"] = "Add entity"
@@ -151,10 +188,10 @@ class ProtocolWizardOptionsFlow(config_entries.OptionsFlow):
                 menu_options["load_template"] = "Load template"
         else:
             menu_options["load_template"] = "Load template"
-        menu_options.update({
-            "export_template": "Export template",
-            "delete_template": "Delete user template",
-        })
+        # With several slaves, exporting happens from a slave's own menu
+        if self._entities:
+            menu_options["export_template"] = "Export template"
+        menu_options["delete_template"] = "Delete user template"
 
         return self.async_show_menu(step_id="init", menu_options=menu_options)
 
@@ -174,8 +211,8 @@ class ProtocolWizardOptionsFlow(config_entries.OptionsFlow):
             elif action.startswith("delete_"):
                 # Delete slave
                 idx = int(action.split("_")[1])
-                slaves = list(self._config_entry.options.get(CONF_SLAVES, []))
-                if idx < len(slaves):
+                slaves = copy.deepcopy(list(self._config_entry.options.get(CONF_SLAVES, [])))
+                if len(slaves) > 1 and idx < len(slaves):
                     deleted = slaves.pop(idx)
                     deleted_slave_id = deleted.get('slave_id')
 
@@ -208,7 +245,9 @@ class ProtocolWizardOptionsFlow(config_entries.OptionsFlow):
             slave_id = slave['slave_id']
             entity_count = len(slave.get('registers', []))
             options[f"configure_{idx}"] = f"{name} (ID {slave_id}) - {entity_count} entities"
-            options[f"delete_{idx}"] = f"Delete: {name} (ID {slave_id})"
+            # The last slave cannot be deleted: remove the hub itself instead
+            if len(slaves) > 1:
+                options[f"delete_{idx}"] = f"Delete: {name} (ID {slave_id})"
         
         return self.async_show_form(
             step_id="select_slave",
@@ -240,6 +279,7 @@ class ProtocolWizardOptionsFlow(config_entries.OptionsFlow):
         if self._entities:
             menu_options["list_entities"] = f"Entities ({len(self._entities)})"
             menu_options["edit_entity"] = "Edit entity"
+            menu_options["export_template"] = "Export this slave as template"
         
         menu_options["back"] = "← Back to slave list"
         
@@ -260,7 +300,7 @@ class ProtocolWizardOptionsFlow(config_entries.OptionsFlow):
         errors = {}
         
         if user_input:
-            slaves = list(self._config_entry.options.get(CONF_SLAVES, []))
+            slaves = copy.deepcopy(list(self._config_entry.options.get(CONF_SLAVES, [])))
             
             # Check for duplicate slave_id
             new_slave_id = user_input["slave_id"]
@@ -298,7 +338,8 @@ class ProtocolWizardOptionsFlow(config_entries.OptionsFlow):
         template_choices.update(get_template_dropdown_choices(templates))
         
         schema_dict = {
-            vol.Required("slave_id"): vol.All(vol.Coerce(int), vol.Range(min=1, max=247)),
+            # 0 and 248-255 are used by some Modbus TCP gateways
+            vol.Required("slave_id"): vol.All(vol.Coerce(int), vol.Range(min=0, max=255)),
             vol.Optional("name"): str,
         }
         
@@ -321,19 +362,25 @@ class ProtocolWizardOptionsFlow(config_entries.OptionsFlow):
         if user_input:
             interval = user_input[CONF_UPDATE_INTERVAL]
 
-            coordinator = (
-                self.hass.data
-                .get(DOMAIN, {})
-                .get("coordinators", {})
-                .get(self._config_entry.entry_id)
+            # Apply to every coordinator of this hub (one per Modbus slave)
+            domain_data = self.hass.data.get(DOMAIN, {})
+            coordinators = domain_data.get("coordinators", {})
+            keys = domain_data.get("entry_coordinator_keys", {}).get(
+                self._config_entry.entry_id, [self._config_entry.entry_id]
             )
-            if coordinator:
-                coordinator.update_interval = timedelta(seconds=interval)
+            for key in keys:
+                coordinator = coordinators.get(key)
+                if coordinator:
+                    coordinator.update_interval = timedelta(seconds=interval)
 
             self._save_options({CONF_UPDATE_INTERVAL: interval})
             return self.async_abort(reason="settings_updated")
 
-        current = self._config_entry.options.get(CONF_UPDATE_INTERVAL, 10)
+        # The interval chosen during setup is stored in the entry data
+        current = self._config_entry.options.get(
+            CONF_UPDATE_INTERVAL,
+            self._config_entry.data.get(CONF_UPDATE_INTERVAL, DEFAULT_UPDATE_INTERVAL),
+        )
         return self.async_show_form(
             step_id="settings",
             data_schema=vol.Schema({
@@ -342,6 +389,24 @@ class ProtocolWizardOptionsFlow(config_entries.OptionsFlow):
                 )
             }),
         )
+
+    def _validate_entity(self, processed: dict, errors: dict, skip_index: int | None = None) -> None:
+        """Checks shared by all protocols for an added or edited entity."""
+        name = str(processed.get("name") or "").strip()
+        if not name:
+            errors["name"] = "required"
+            return
+
+        # Entity values are keyed by name, so two entities with the same name
+        # on one device would show each other's value.
+        key = _name_key(name)
+        for idx, other in enumerate(self._entities):
+            if idx != skip_index and _name_key(other.get("name")) == key:
+                errors["name"] = "duplicate_name"
+                return
+
+        if processed.get("format") and not is_safe_format(str(processed["format"])):
+            errors["format"] = "invalid_format"
 
     # ------------------------------------------------------------------
     # ADD
@@ -356,13 +421,16 @@ class ProtocolWizardOptionsFlow(config_entries.OptionsFlow):
             
             processed = self.schema_handler.process_input(user_input, errors, existing=None)
             if processed and not errors:
+                self._validate_entity(processed, errors)
+            if processed and not errors:
                 self._entities.append(processed)
                 self._save_entities()
                 return await self.async_step_init()
 
         return self.async_show_form(
             step_id="add_entity",
-            data_schema=self.schema_handler.get_schema(),
+            # After a rejected submit, keep what the user entered
+            data_schema=self.schema_handler.get_schema(user_input),
             errors=errors,
         )
 
@@ -404,13 +472,22 @@ class ProtocolWizardOptionsFlow(config_entries.OptionsFlow):
         errors = {}
 
         if user_input:
+            # An emptied text field is not submitted at all: treat it as cleared,
+            # otherwise the stored value would silently stay.
+            user_input = {
+                **{key: "" for key in _CLEARABLE_TEXT_FIELDS if key not in user_input},
+                **user_input,
+            }
             processed = self.schema_handler.process_input(user_input, errors, existing=entity)
+            if processed and not errors:
+                self._validate_entity(processed, errors, skip_index=self._edit_index)
             if processed and not errors:
                 self._entities[self._edit_index] = processed
                 self._save_entities()
                 return await self.async_step_init()
 
-        defaults = self.schema_handler.get_defaults(entity)
+        # After a rejected submit, show what the user entered rather than the stored values
+        defaults = self.schema_handler.get_defaults({**entity, **(user_input or {})})
         return self.async_show_form(
             step_id="edit_entity_form",
             data_schema=self.schema_handler.get_schema(defaults),
@@ -563,11 +640,16 @@ class ProtocolWizardOptionsFlow(config_entries.OptionsFlow):
                 "protocol": self.protocol,
             }
             
+            export_entities = [
+                {k: v for k, v in entity.items() if k != CONF_DETECTED_REGISTER_TYPE}
+                for entity in self._entities
+            ]
+
             success, message = await save_template(
                 self.hass,
                 self.protocol,
                 name,
-                self._entities,
+                export_entities,
                 metadata=metadata,
                 to_user_dir=to_user_dir
             )
@@ -616,42 +698,37 @@ class ProtocolWizardOptionsFlow(config_entries.OptionsFlow):
             return json.load(f)
 
     def _save_entities(self):
-        options = dict(self._config_entry.options)
+        # Work on deep copies: Home Assistant only saves the entry (and tells
+        # listeners) when the new options differ from the stored ones, so the
+        # stored lists must never be changed in place.
+        options = copy.deepcopy(dict(self._config_entry.options))
+        entities = copy.deepcopy(self._entities)
 
         if self.protocol == CONF_PROTOCOL_MODBUS:
-            # Check if we're in slave context
-            if self._selected_slave_index is not None:
-                # Save to specific slave's registers
-                slaves = list(options.get(CONF_SLAVES, []))
-                if slaves and self._selected_slave_index < len(slaves):
-                    slaves[self._selected_slave_index]['registers'] = self._entities
-                    options[CONF_SLAVES] = slaves
+            slaves = options.get(CONF_SLAVES) or []
+            if slaves:
+                # Slave context, or single slave mode (first slave)
+                idx = self._selected_slave_index if self._selected_slave_index is not None else 0
+                if idx < len(slaves):
+                    slaves[idx]['registers'] = entities
             else:
-                # Check if we have slaves at all
-                slaves = list(options.get(CONF_SLAVES, []))
-                if slaves:
-                    # Single slave mode - save to first slave
-                    slaves[0]['registers'] = self._entities
-                    options[CONF_SLAVES] = slaves
-                else:
-                    # True backward compat: no slaves exist yet
-                    options[CONF_REGISTERS] = self._entities
+                # True backward compat: no slaves exist yet
+                options[CONF_REGISTERS] = entities
         elif self.protocol == CONF_PROTOCOL_BACNET:
             # BACnet uses bacnet_devices structure (similar to Modbus slaves)
-            bacnet_devices = list(options.get(CONF_BACNET_DEVICES, []))
+            bacnet_devices = options.get(CONF_BACNET_DEVICES) or []
             if bacnet_devices:
                 # Save to first device's entities
-                bacnet_devices[0]['entities'] = self._entities
-                options[CONF_BACNET_DEVICES] = bacnet_devices
+                bacnet_devices[0]['entities'] = entities
                 _LOGGER.info("[Options Flow] Saved %d entities to BACnet device %d",
-                            len(self._entities), bacnet_devices[0]['device_id'])
+                            len(entities), bacnet_devices[0]['device_id'])
             else:
                 # Fallback to old structure (shouldn't happen)
-                options[CONF_ENTITIES] = self._entities
+                options[CONF_ENTITIES] = entities
                 _LOGGER.warning("[Options Flow] No bacnet_devices found, using fallback")
         else:
             # Other protocols (SNMP, MQTT, etc.)
-            options[CONF_ENTITIES] = self._entities
+            options[CONF_ENTITIES] = entities
         
         # Update entry (synchronous)
         self.hass.config_entries.async_update_entry(self._config_entry, options=options)
@@ -713,10 +790,15 @@ class ModbusSchemaHandler:
                             "uint32", "int32",
                             "float32",
                             "uint64", "int64",
+                            "string",
                         ],
                         mode=selector.SelectSelectorMode.DROPDOWN,
                     )
                 ),
+
+            # Only used for strings: number of registers (2 characters each)
+            vol.Optional("size", default=defaults.get("size", 1)):
+                vol.All(vol.Coerce(int), vol.Range(min=1, max=MAX_REGISTER_COUNT)),
 
             vol.Required("rw", default=defaults.get("rw", "read")):
                 selector.SelectSelector(
@@ -743,15 +825,16 @@ class ModbusSchemaHandler:
                     mode=selector.SelectSelectorMode.DROPDOWN,
                 )
             ),
-            vol.Optional("icon", default=defaults.get("icon", "")): str,  # e.g. mdi:thermometer
-            vol.Optional("unit", default=defaults.get("unit", "")): str,
-            vol.Optional("min", default=0.0): vol.Coerce(float),
-            vol.Optional("max", default=65535.0 if "uint" in defaults.get("data_type", "") else 100.0): vol.Coerce(float),
-            vol.Optional("step", default=0.1 if "float" in defaults.get("data_type", "") else 1.0): vol.Coerce(float),
-            vol.Optional("format", default=defaults.get("format", "")): str,
+            _optional_text("icon", defaults): str,  # e.g. mdi:thermometer
+            _optional_text("unit", defaults): str,
+            # Limits for writable numbers. Empty = limits that fit the data type.
+            _optional_number("min", defaults): vol.Coerce(float),
+            _optional_number("max", defaults): vol.Coerce(float),
+            _optional_number("step", defaults): vol.All(vol.Coerce(float), vol.Range(min=0, min_included=False)),
+            _optional_text("format", defaults): str,
             vol.Optional("scale", default=defaults.get("scale", 1.0)): vol.Coerce(float),
             vol.Optional("offset", default=defaults.get("offset", 0.0)): vol.Coerce(float),
-            vol.Optional("options", default=defaults.get("options", "")): str,   # options: JSON string mapping raw values to labels
+            _optional_text("options", defaults): str,   # options: JSON string mapping raw values to labels
             vol.Optional(
                 CONF_BYTE_ORDER,
                 default=defaults.get(CONF_BYTE_ORDER, "big")
@@ -792,13 +875,27 @@ class ModbusSchemaHandler:
                 if not isinstance(processed["options"], dict):
                     processed["options"]="" # if it is rubish, we dont use it
             except Exception:
-                errors["options"] = ""
+                processed["options"] = ""
         # Update with new values, handling empty strings properly
         for key, value in user_input.items():
             if value in (" ","", None):
                 processed.pop(key, None)  # Clear if empty
             elif value is not None:
                 processed[key] = value        
+
+        if existing:
+            # Edit form: a number field left empty means "use the default"
+            for key in ("min", "max", "step"):
+                if key not in user_input:
+                    processed.pop(key, None)
+
+            # A changed address or register type invalidates an earlier auto-detection
+            if (
+                str(existing.get("address")) != str(processed.get("address"))
+                or existing.get("register_type") != processed.get("register_type")
+            ):
+                processed.pop(CONF_DETECTED_REGISTER_TYPE, None)
+
         # Calculate size based on data_type
         type_sizes = {
             "uint16": 1, "int16": 1,
@@ -813,7 +910,7 @@ class ModbusSchemaHandler:
         # Convert types
         try:
             processed["address"] = int(processed["address"])
-            processed["size"] = int(processed.get("size", 1))
+            processed["size"] = max(1, min(MAX_REGISTER_COUNT, int(processed.get("size", 1))))
             processed["scale"] = float(processed.get("scale", 1.0))
             processed["offset"] = float(processed.get("offset", 0.0))
         except (ValueError, TypeError) as err:
@@ -992,16 +1089,16 @@ class BACnetSchemaHandler:
                     )
                 ),
             
-            vol.Optional("icon", default=defaults.get("icon", "")): str,
-            vol.Optional("unit", default=defaults.get("unit", "")): str,
+            _optional_text("icon", defaults): str,
+            _optional_text("unit", defaults): str,
             
             # Value transformation
             vol.Optional("scale", default=defaults.get("scale", 1.0)): vol.Coerce(float),
             vol.Optional("offset", default=defaults.get("offset", 0.0)): vol.Coerce(float),
-            vol.Optional("format", default=defaults.get("format", "")): str,
+            _optional_text("format", defaults): str,
             
             # Options mapping (JSON string)
-            vol.Optional("options", default=defaults.get("options", "")): str,
+            _optional_text("options", defaults): str,
             
             # Number entity constraints (for writable numeric entities)
             vol.Optional("min", default=defaults.get("min", 0.0)): vol.Coerce(float),
@@ -1021,34 +1118,34 @@ class BACnetSchemaHandler:
         # Validate address format
         address = processed.get("address", "").strip()
         if not address:
-            errors["address"] = "Address is required"
+            errors["address"] = "required"
             return None
         
         # Validate BACnet address format: "objectType:instance:property"
         parts = address.split(":")
         if len(parts) != 3:
-            errors["address"] = "Invalid format. Expected: objectType:instance:property"
+            errors["address"] = "invalid_bacnet_address"
             return None
         
         # Validate instance is a number
         try:
             instance = int(parts[1])
             if instance < 0 or instance > 4194303:
-                errors["address"] = "Instance must be between 0 and 4194303"
+                errors["address"] = "invalid_bacnet_instance"
                 return None
         except ValueError:
-            errors["address"] = "Instance must be a number"
+            errors["address"] = "invalid_bacnet_instance"
             return None
         
         # Validate write priority
         try:
             priority = int(processed.get("write_priority", 8))
             if priority < 1 or priority > 16:
-                errors["write_priority"] = "Priority must be between 1 and 16"
+                errors["write_priority"] = "invalid_priority"
                 return None
             processed["write_priority"] = priority
         except (ValueError, TypeError):
-            errors["write_priority"] = "Invalid priority value"
+            errors["write_priority"] = "invalid_priority"
             return None
         
         # Parse options JSON if provided
@@ -1064,11 +1161,11 @@ class BACnetSchemaHandler:
             try:
                 opts = json.loads(opts_str)
                 if not isinstance(opts, dict):
-                    errors["options"] = "Options must be a JSON object"
+                    errors["options"] = "invalid_json"
                     return None
                 processed["options"] = opts
-            except json.JSONDecodeError as err:
-                errors["options"] = f"Invalid JSON: {err}"
+            except json.JSONDecodeError:
+                errors["options"] = "invalid_json"
                 return None
         else:
             processed.pop("options", None)
@@ -1087,7 +1184,7 @@ class BACnetSchemaHandler:
             processed["max"] = float(processed.get("max", 100.0))
             processed["step"] = float(processed.get("step", 1.0))
         except (ValueError, TypeError):
-            errors["scale"] = "Invalid numeric value"
+            errors["scale"] = "invalid_number"
             return None
         
         # Set required defaults
@@ -1190,7 +1287,7 @@ class SNMPSchemaHandler:
         return vol.Schema({
             vol.Required("name", default=defaults.get("name")): str,
             vol.Required("address", default=defaults.get("address")): str,
-            vol.Optional("read_mode", default="get"): selector.SelectSelector(
+            vol.Optional("read_mode", default=defaults.get("read_mode", "get")): selector.SelectSelector(
                 selector.SelectSelectorConfig(
                     options=[
                         {"value": "get", "label": "Get (single value)"},
@@ -1202,7 +1299,10 @@ class SNMPSchemaHandler:
             vol.Required("data_type", default=defaults.get("data_type", "string")):
                 selector.SelectSelector(
                     selector.SelectSelectorConfig(
-                        options=["string", "integer", "counter32", "counter64", "gauge32", "float"],
+                        options=[
+                            "string", "integer", "counter32", "counter64", "gauge32",
+                            "timeticks", "ipaddress", "objectid", "float",
+                        ],
                         mode=selector.SelectSelectorMode.DROPDOWN,
                     )
                 ),
@@ -1231,12 +1331,12 @@ class SNMPSchemaHandler:
                     mode=selector.SelectSelectorMode.DROPDOWN,
                 )
             ),
-            vol.Optional("icon", default=defaults.get("icon", "")): str,
-            vol.Optional("unit", default=defaults.get("unit", "")): str,
+            _optional_text("icon", defaults): str,
+            _optional_text("unit", defaults): str,
             vol.Optional("scale", default=defaults.get("scale", 1.0)): vol.Coerce(float),
             vol.Optional("offset", default=defaults.get("offset", 0.0)): vol.Coerce(float),
-            vol.Optional("format", default=defaults.get("format", "")): str,
-            vol.Optional("options", default=defaults.get("options", "")): str,
+            _optional_text("format", defaults): str,
+            _optional_text("options", defaults): str,
         })
 
     
@@ -1395,7 +1495,7 @@ class MQTTSchemaHandler:
                         mode=selector.SelectSelectorMode.DROPDOWN,
                     )
                 ),
-            vol.Optional("qos", default=defaults.get("qos", 0)):
+            vol.Optional("qos", default=str(defaults.get("qos", 0))):
                 selector.SelectSelector(
                     selector.SelectSelectorConfig(
                         options=[
@@ -1409,13 +1509,13 @@ class MQTTSchemaHandler:
             vol.Optional("retain", default=defaults.get("retain", False)): bool,
             vol.Optional("scale", default=defaults.get("scale", 1.0)): vol.Coerce(float),
             vol.Optional("offset", default=defaults.get("offset", 0.0)): vol.Coerce(float),
-            vol.Optional("format", default=defaults.get("format", "")): str,
-            vol.Optional("options", default=defaults.get("options", "")): str,
+            _optional_text("format", defaults): str,
+            _optional_text("options", defaults): str,
             vol.Optional("device_class", default=defaults.get("device_class", "")): str,
             vol.Optional("state_class", default=defaults.get("state_class", "")): str,
             vol.Optional("entity_category", default=defaults.get("entity_category", "")): str,
-            vol.Optional("icon", default=defaults.get("icon", "")): str,
-            vol.Optional("unit", default=defaults.get("unit", "")): str,
+            _optional_text("icon", defaults): str,
+            _optional_text("unit", defaults): str,
         })
     
     def process_input(self, user_input, errors, existing=None):
@@ -1429,18 +1529,18 @@ class MQTTSchemaHandler:
         # Validate topic format
         topic = processed.get("address", "")
         if not topic:
-            errors["address"] = "Topic cannot be empty"
+            errors["address"] = "required"
             return None
         
         # Validate QoS
         try:
             qos = int(processed.get("qos", 0))
             if qos not in (0, 1, 2):
-                errors["qos"] = "QoS must be 0, 1, or 2"
+                errors["qos"] = "invalid_qos"
                 return None
             processed["qos"] = qos
         except (ValueError, TypeError):
-            errors["qos"] = "Invalid QoS value"
+            errors["qos"] = "invalid_qos"
             return None
         
         # Ensure boolean retain
@@ -1453,7 +1553,7 @@ class MQTTSchemaHandler:
                 opts = json.loads(opts_str)
                 processed["options"] = opts
             except json.JSONDecodeError:
-                errors["options"] = "Invalid JSON format"
+                errors["options"] = "invalid_json"
                 return None
         elif isinstance(opts_str, dict):
             # Already a dict (from template)
@@ -1479,7 +1579,7 @@ class MQTTSchemaHandler:
             processed["scale"] = float(processed.get("scale", 1.0))
             processed["offset"] = float(processed.get("offset", 0.0))
         except (ValueError, TypeError):
-            errors["scale"] = "Invalid number"
+            errors["scale"] = "invalid_number"
             return None
         
         return processed

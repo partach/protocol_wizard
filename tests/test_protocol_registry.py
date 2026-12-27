@@ -127,9 +127,9 @@ class TestBaseProtocolCoordinatorFormatValue:
 
     def test_format_with_none_value(self):
         coord = self._make_coordinator()
-        # None can't be converted to float, should still work via value placeholder
+        # A missing reading stays missing (it must not become the text "None")
         result = coord._format_value(None, {"format": "{value}"})
-        assert result == "None"
+        assert result is None
 
     def test_format_error_returns_original(self):
         coord = self._make_coordinator()

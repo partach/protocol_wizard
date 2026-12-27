@@ -95,6 +95,26 @@
           "use_template": "Use a template",
           "template": "Template"
         }
+      },
+      "mqtt_common": {
+        "title": "MQTT Broker",
+        "description": "Connection settings for the MQTT broker.",
+        "data": {
+          "name": "Name",
+          "broker": "Broker",
+          "port": "Port",
+          "username": "Username",
+          "password": "Password",
+          "tls": "Use TLS (encrypted connection)",
+          "update_interval": "Update interval (seconds)",
+          "use_template": "Use a template",
+          "template": "Template"
+        },
+        "data_description": {
+          "broker": "Hostname or IP address of the MQTT broker",
+          "port": "Usually 1883, or 8883 with TLS",
+          "tls": "The broker's certificate must be trusted by the system"
+        }
       }
     },
     "error": {
@@ -104,7 +124,8 @@
       "no_devices_found": "No BACnet devices discovered. Try manual entry.",
       "discovery_timeout": "Device discovery timed out. Check network and try again.",
       "discovery_failed": "Discovery failed. Check network or use manual entry.",
-      "invalid_input": "Invalid input values. Check device ID and network number."
+      "invalid_input": "Invalid input values. Check device ID and network number.",
+      "required": "This field is required."
     },
     "abort": {
       "template_exported": "Template exported successfully",
@@ -138,7 +159,12 @@
           "rw": "Read/Write Mode",
           "read_mode": "Read Mode",
           "format": "Format String",
-          "options": "Options"
+          "options": "Options",
+          "size": "Size (registers)",
+          "min": "Minimum",
+          "max": "Maximum",
+          "step": "Step",
+          "write_priority": "Write priority"
         },
         "data_description": {
           "name": "Unique name for this entity",
@@ -146,8 +172,12 @@
           "data_type": "How to interpret the raw value",
           "rw": "Read-only, write-only, or both",
           "read_mode": "Get: single value; Walk: full subtree (SNMP only)",
-          "format": "Optional string in json format to tranform value",
-          "options": "Optional JSON creating select entity (specify dict in json braces)"
+          "format": "Optional display format. Placeholders go between curly brackets: value (value:.1f gives one decimal), d h m s for a duration in seconds, upper or lower for text. See the README for examples.",
+          "options": "Optional JSON creating select entity (specify dict in json braces)",
+          "size": "Number of 16-bit registers. Only used for strings (2 characters per register).",
+          "min": "Lowest value a writable number accepts. Empty: fits the data type.",
+          "max": "Highest value a writable number accepts. Empty: fits the data type.",
+          "step": "Step of a writable number. Empty: 1, or 0.1 for floats."
         }
       },
       "edit_entity_form": {
@@ -158,15 +188,24 @@
           "data_type": "Data Type",
           "rw": "Read/Write Mode",
           "format": "Format String",
-          "options": "Options"
+          "options": "Options",
+          "size": "Size (registers)",
+          "min": "Minimum",
+          "max": "Maximum",
+          "step": "Step",
+          "write_priority": "Write priority"
         },
         "data_description": {
           "name": "Unique name for this entity",
           "address": "Register address (Modbus) or OID (SNMP)",
           "data_type": "How to interpret the raw value",
           "rw": "Read-only, write-only, or both",
-          "format": "Optional string in json format to tranform value",
-          "options": "Optional JSON creating select entity (specify dict in json braces)"
+          "format": "Optional display format. Placeholders go between curly brackets: value (value:.1f gives one decimal), d h m s for a duration in seconds, upper or lower for text. See the README for examples.",
+          "options": "Optional JSON creating select entity (specify dict in json braces)",
+          "size": "Number of 16-bit registers. Only used for strings (2 characters per register).",
+          "min": "Lowest value a writable number accepts. Empty: fits the data type.",
+          "max": "Highest value a writable number accepts. Empty: fits the data type.",
+          "step": "Step of a writable number. Empty: 1, or 0.1 for floats."
         }
       },
       "load_template": {
@@ -180,7 +219,26 @@
     "error": {
       "load_failed": "Failed to load template.",
       "template_empty_or_duplicate": "Template contains no new entities or all are duplicates.",
-      "template_not_found": "Template file not found."
+      "template_not_found": "Template file not found.",
+      "required": "This field is required.",
+      "invalid_number": "Enter a valid number.",
+      "invalid_json": "Enter valid JSON: pairs of \"value\": \"label\" between curly brackets, for example \"0\": \"Off\", \"1\": \"On\".",
+      "invalid_format": "Unsupported format. Allowed placeholders, each between curly brackets: value (value:.1f gives one decimal), d, h, m, s, upper, lower.",
+      "duplicate_name": "Another entity on this device already has this name.",
+      "duplicate_slave_id": "A slave with this ID already exists.",
+      "invalid_bacnet_address": "Use the format objectType:instance:property, for example analogInput:0:presentValue.",
+      "invalid_bacnet_instance": "The instance must be a number between 0 and 4194303.",
+      "invalid_qos": "QoS must be 0, 1 or 2.",
+      "invalid_priority": "Priority must be between 1 and 16.",
+      "export_failed": "The template could not be exported: {error}",
+      "delete_failed": "The template could not be deleted: {error}"
+    },
+    "abort": {
+      "settings_updated": "Settings updated.",
+      "template_exported": "Template exported successfully.",
+      "template_deleted": "Template deleted successfully.",
+      "no_templates": "No templates are available for this protocol.",
+      "no_user_templates": "There are no user templates to delete."
     }
   },
   "entity": {

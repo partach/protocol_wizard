@@ -1,5 +1,33 @@
 ## Changelog
 
+### [Unreleased] - Bug and security fixes
+Security
+- The services (read/write register, SNMP, MQTT, BACnet, add entity) can only be called by administrators (automations and scripts are not affected) and now validate their input
+- Format strings are restricted to `{value}`, `{d} {h} {m} {s}`, `{upper}` and `{lower}`; anything else is ignored
+- The card no longer loads its Lit library from a CDN: it is shipped with the integration (`lit.min.js`)
+- MQTT: optional TLS; publishing to wildcard topics is refused; every hub uses its own client ID
+- pymodbus / Home Assistant log levels are no longer changed globally
+
+Fixes
+- Changes made in the options (entities, slaves, templates, update interval) were sometimes not saved or not applied
+- When a device is offline its entities become "unavailable" instead of "unknown"; an offline device no longer blocks start-up
+- Modbus: word order "little" was ignored, `string` registers, negative `int16` writes, UDP (ran as TCP), register type `auto` (entity ended up on the wrong platform after a restart), baud rates up to 115200, slave ID 0-255, a silent slave no longer disconnects the other slaves on the same bus
+- Modbus: writable numbers are no longer limited to 0-100 by default; the limits follow the data type
+- SNMP: writing to vendor OIDs (typed values), reading a single value through the service/card, missing OIDs no longer show an error text as value
+- BACnet: several hubs can share the BACnet/IP port, a refused write is reported as failed, an error reply from a device no longer breaks the update, the connection test during setup is released again, writable binary objects become a switch
+- MQTT: scale/offset, QoS and retain of an entity are used, unused subscriptions are removed, JSON payloads on normal topics, a wrong password fails quickly
+- Card: BACnet errors are shown, a failed read no longer offers "Create entity", detected Modbus register type is used
+- Entity names must be unique per device (they showed each other's value); optional fields can be emptied again when editing
+- Missing texts for errors and messages in the configuration dialogs
+
+### [0.7.7] - Duplicate dashboard resource fix
+- Fixes a second card resource being added on every restart with HA 2026.11, where the Marketplace moves `/hacsfiles/...` to `/local/community/...`
+- Duplicates left behind by earlier versions are now cleaned up automatically on restart
+- Card registers under `/local/community/`, which works with and without HACS/Marketplace
+- No more "protocol_wizard-card has already been used" errors in the browser console
+- Silenced the `async_get_device` deprecation warning from HA 2026.11
+- Thanks to @user45876 for the detailed report (#82)
+
 ### [0.7.4] - Ehanced Template Handling
 - if you come from 0.7.0 or before: Needs re-install of your devices (should be less painfull then it sounds)
 - fixes for drop down / options

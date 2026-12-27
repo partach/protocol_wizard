@@ -98,14 +98,15 @@ class TestModbusDecodeValue:
         coord.client.raw_client.convert_from_registers.return_value = 42
         coord._decode_value([0, 42], {"data_type": "uint32", "word_order": "little"})
         call_args = coord.client.raw_client.convert_from_registers.call_args
-        assert call_args.kwargs.get("word_order", call_args[1].get("word_order")) == 1
+        # pymodbus expects the literal strings "big" / "little"
+        assert call_args.kwargs.get("word_order", call_args[1].get("word_order")) == "little"
 
     def test_decode_with_word_order_big(self):
         coord = _make_coordinator()
         coord.client.raw_client.convert_from_registers.return_value = 42
         coord._decode_value([42, 0], {"data_type": "uint32", "word_order": "big"})
         call_args = coord.client.raw_client.convert_from_registers.call_args
-        assert call_args.kwargs.get("word_order", call_args[1].get("word_order")) == 0
+        assert call_args.kwargs.get("word_order", call_args[1].get("word_order")) == "big"
 
     def test_decode_exception_returns_none(self):
         coord = _make_coordinator()

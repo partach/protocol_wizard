@@ -30,6 +30,13 @@ class NumberManager(BaseEntityManager):
         if entity_config.get("options"):
             return False
 
+        # A writable BACnet binary object is a switch
+        if (
+            getattr(getattr(self, "coordinator", None), "protocol_name", None) == "bacnet"
+            and str(entity_config.get("data_type", "")).lower() == "boolean"
+        ):
+            return False
+
         return rw in ("write", "rw")
 
     def _create_entity(self, entity_config: dict, unique_id: str, key: str):

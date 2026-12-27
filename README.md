@@ -191,7 +191,8 @@ When adding or editing a register, the following fields are available:
 |--------------------|----------|---------------|------------------------------------------------------------------------------------------------------------------|
 | **name**           | Yes      | -             | Human-readable name for the entity                                                                               |
 | **address**        | Yes      | -             | Modbus register address (0–65535)                                                                                |
-| **data_type**      | Yes      | `uint16`      | How to decode the value: `uint16`, `int16`, `uint32`, `int32`, `float32`, `uint64`, `int64`                        |
+| **data_type**      | Yes      | `uint16`      | How to decode the value: `uint16`, `int16`, `uint32`, `int32`, `float32`, `uint64`, `int64`, `string`              |
+| **size**           | No       | `1`           | Number of registers. Only used for `string` (2 characters per register); other types have a fixed size          |
 | **register_type**  | Yes      | `input`       | Function code: `auto`, `holding`, `input`, `coil`, `discrete`                                                    |
 | **rw**             | Yes      | `read`        | Entity type: `read` (sensor), `write` (number), `rw` (both)                                                       |
 | **unit**           | No       | -             | Unit of measurement (e.g., "V", "A", "W")                                                                        |
@@ -201,10 +202,12 @@ When adding or editing a register, the following fields are available:
 | **switch_options** | No       | -             | Creates a switch instead of select for 2-state values (e.g., `{"on_value": "1", "off_value": "0"}`)              |
 | **byte_order**     | No       | `big`         | Byte order within each word (big/little)                                                                         |
 | **word_order**     | No       | `big`         | Order of the 16-bit words (big/little) for multi-register values                                                 |
-| **format**         | No       | -             | python formating for read values like {d}d {h}h {m}m for seconds to human readible value                         |
-| **min**            | No       | -             | Minimum value for writeable number entities                                                                       |
-| **max**            | No       | -             | Maximum value for writeable number entities                                                                       |
-| **step**           | No       | `1.0`         | Step size for number entity adjustments                                                                          |
+| **format**         | No       | -             | Display format: `{value}` (e.g. `{value:.1f} V`), `{d}d {h}h {m}m {s}s` for seconds, `{upper}` / `{lower}` for text |
+| **min**            | No       | fits data type | Minimum value for writeable number entities (empty: the lowest value the data type allows)                       |
+| **max**            | No       | fits data type | Maximum value for writeable number entities (empty: the highest value the data type allows)                      |
+| **step**           | No       | `1` / `0.1`   | Step size for number entity adjustments (0.1 for `float32`)                                                      |
+
+Entity names must be unique per device: an entity's value is looked up by its name.
 
 ### Quick Tips for Common Use Cases
 - **Voltages/Currents**: `data_type = "uint16"`, `scale = 0.1` or `0.01`, unit "V"/"A"

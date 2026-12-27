@@ -10,7 +10,7 @@ from homeassistant.data_entry_flow import FlowResult
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import callback
 from pymodbus.client import AsyncModbusSerialClient, AsyncModbusTcpClient, AsyncModbusUdpClient
-from .protocols.mqtt import CONF_BROKER, DEFAULT_PORT, CONF_USERNAME, CONF_PASSWORD
+from .protocols.mqtt import CONF_BROKER, DEFAULT_PORT, CONF_USERNAME, CONF_PASSWORD, CONF_TLS
 from .const import (
     CONNECTION_TYPE_SERIAL,
     CONNECTION_TYPE_IP,
@@ -50,10 +50,6 @@ from .protocols import ProtocolRegistry
 from .template_utils import get_available_templates, get_template_dropdown_choices, load_template
 
 _LOGGER = logging.getLogger(__name__)
-# Reduce noise from pymodbus
-# Setting parent logger to CRITICAL to catch all sub-loggers
-logging.getLogger("pymodbus").setLevel(logging.CRITICAL)
-logging.getLogger("pymodbus.logging").setLevel(logging.CRITICAL)
 
 class ProtocolWizardConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     """Handle config flow for Protocol Wizard."""
@@ -203,7 +199,7 @@ class ProtocolWizardConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                         mode=selector.SelectSelectorMode.DROPDOWN
                     )
                 ),
-                vol.Required(CONF_BAUDRATE, default=DEFAULT_BAUDRATE): vol.In([2400, 4800, 9600, 19200, 38400]),
+                vol.Required(CONF_BAUDRATE, default=DEFAULT_BAUDRATE): vol.In([1200, 2400, 4800, 9600, 19200, 38400, 57600, 115200]),
                 vol.Required(CONF_PARITY, default=DEFAULT_PARITY): vol.In(["N", "E", "O"]),
                 vol.Required(CONF_STOPBITS, default=DEFAULT_STOPBITS): vol.In([1, 2]),
                 vol.Required(CONF_BYTESIZE, default=DEFAULT_BYTESIZE): vol.In([7, 8]),
@@ -323,7 +319,7 @@ class ProtocolWizardConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         schema_dict = {
             vol.Required(CONF_SLAVE_ID, default=DEFAULT_SLAVE_ID): selector.NumberSelector(
                 selector.NumberSelectorConfig(
-                    min=1,
+                    min=0,  # unit ID 0 is used by some Modbus TCP devices
                     max=255,
                     step=1,
                     mode=selector.NumberSelectorMode.BOX,
@@ -744,12 +740,14 @@ class ProtocolWizardConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             await self.async_set_unique_id(unique_id)
             self._abort_if_unique_id_configured()
 
-            # Test connection
+            # Test connection: open the BACnet/IP port and check that the device
+            # answers. The test client is always released again afterwards.
+            client = None
             try:
                 from .protocols.bacnet.client import BACnetClient
                 client = BACnetClient(self.hass, host, device_id, port, network_number)
 
-                if await client.connect():
+                if await client.connect() and await client.probe():
                     device_config = {
                         "device_id": device_id,
                         "address": host,
@@ -778,6 +776,12 @@ class ProtocolWizardConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             except Exception as err:
                 _LOGGER.error("BACnet connection test failed: %s", err)
                 errors["base"] = "unknown"
+            finally:
+                if client is not None:
+                    try:
+                        await client.disconnect()
+                    except Exception as err:
+                        _LOGGER.debug("Error releasing BACnet test client: %s", err)
 
             if errors:
                 return await self.async_step_bacnet_manual(user_input=None, errors=errors)
@@ -840,6 +844,7 @@ class ProtocolWizardConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 CONF_PORT: user_input.get(CONF_PORT, DEFAULT_PORT),
                 CONF_USERNAME: user_input.get(CONF_USERNAME, ""),
                 CONF_PASSWORD: user_input.get(CONF_PASSWORD, ""),
+                CONF_TLS: bool(user_input.get(CONF_TLS, False)),
                 CONF_UPDATE_INTERVAL: user_input.get(CONF_UPDATE_INTERVAL, 30),
             }
 
@@ -885,6 +890,9 @@ class ProtocolWizardConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             vol.Optional(CONF_PASSWORD): selector.TextSelector(
                 selector.TextSelectorConfig(type=selector.TextSelectorType.PASSWORD)
             ),
+            # Encrypts the connection; the broker certificate must be trusted
+            # by the system (port is usually 8883)
+            vol.Optional(CONF_TLS, default=False): bool,
             vol.Optional(CONF_UPDATE_INTERVAL, default=30): vol.All(
                 vol.Coerce(int), vol.Range(min=5, max=300)
             ),
@@ -922,6 +930,7 @@ class ProtocolWizardConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 username=config.get(CONF_USERNAME) or None,
                 password=config.get(CONF_PASSWORD) or None,
                 timeout=10.0,
+                tls=bool(config.get(CONF_TLS, False)),
             )
 
             connected = await client.connect()

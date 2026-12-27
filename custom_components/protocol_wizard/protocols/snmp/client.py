@@ -18,6 +18,16 @@ from pysnmp.hlapi.v3arch.asyncio import (
     set_cmd,
     walk_cmd,
 )
+from pysnmp.proto.rfc1902 import (
+    Counter32,
+    Counter64,
+    Gauge32,
+    Integer32,
+    IpAddress,
+    ObjectIdentifier,
+    OctetString,
+    TimeTicks,
+)
 
 from ..base import BaseProtocolClient
 
@@ -28,6 +38,61 @@ _LOGGER = logging.getLogger(__name__)
 # executor and kept for the lifetime of the process.
 _SNMP_ENGINE: SnmpEngine | None = None
 _ENGINE_LOCK = asyncio.Lock()
+
+
+# data_type (as used in entity configs and the card) -> SNMP value class
+_SNMP_VALUE_TYPES = {
+    "string": OctetString,
+    "octetstring": OctetString,
+    "float": OctetString,  # SNMP has no float type; sent as text
+    "integer": Integer32,
+    "integer32": Integer32,
+    "counter32": Counter32,
+    "counter64": Counter64,
+    "gauge32": Gauge32,
+    "unsigned32": Gauge32,
+    "timeticks": TimeTicks,
+    "ipaddress": IpAddress,
+    "objectid": ObjectIdentifier,
+}
+_SNMP_INTEGER_TYPES = (Integer32, Counter32, Counter64, Gauge32, TimeTicks)
+
+# Placeholder values an SNMPv2c agent returns instead of an error
+_SNMP_MISSING_TYPES = ("NoSuchObject", "NoSuchInstance", "EndOfMibView")
+
+
+def _is_missing(value: Any) -> bool:
+    """True if a varbind value means 'nothing exists at this OID'."""
+    return type(value).__name__ in _SNMP_MISSING_TYPES
+
+
+def to_snmp_value(value: Any, data_type: str | None) -> Any:
+    """Wrap a Python value in the SNMP type named by data_type.
+
+    pysnmp can only pick the type itself for OIDs found in its bundled MIBs,
+    so writes to vendor OIDs need an explicitly typed value.
+    """
+    if hasattr(value, "prettyPrint"):
+        return value  # already an SNMP value
+
+    key = str(data_type or "").lower()
+    value_class = _SNMP_VALUE_TYPES.get(key)
+    if value_class is None:
+        if isinstance(value, bool):
+            return Integer32(int(value))
+        if isinstance(value, int):
+            return Integer32(value)
+        return OctetString(str(value))
+
+    if value_class in _SNMP_INTEGER_TYPES:
+        if isinstance(value, str):
+            value = float(value.strip())
+        return value_class(int(round(float(value))))
+
+    if value_class is OctetString and isinstance(value, bytes):
+        return OctetString(value)
+
+    return value_class(str(value))
 
 
 def _iter_pysnmp_mib_module_names(mib_builder):
@@ -149,11 +214,13 @@ class SNMPClient(BaseProtocolClient):
                 _LOGGER.debug("SNMP engine initialized for %s:%s", self.host, self.port)
 
     async def connect(self) -> bool:
-        """Test connectivity by reading sysDescr.0."""
+        """Test connectivity by reading sysDescr.0.
+
+        Any answer from the agent counts, including "no such object".
+        """
         try:
             await self._ensure_engine()
-            value = await self.read("1.3.6.1.2.1.1.1.0")  # sysDescr
-            self._connected = value is not None
+            await self.read("1.3.6.1.2.1.1.1.0")  # sysDescr
             return self._connected
         except Exception as err:
             _LOGGER.error("SNMP connection test failed for %s:%s: %s", self.host, self.port, err)
@@ -171,7 +238,10 @@ class SNMPClient(BaseProtocolClient):
         self._connected = False
 
     async def read(self, address: str, **kwargs) -> Any | None:
-        """Read a single OID."""
+        """Read a single OID.
+
+        Returns None if the agent does not answer or has nothing at this OID.
+        """
         await self._ensure_engine()
 
         try:
@@ -184,55 +254,57 @@ class SNMPClient(BaseProtocolClient):
             )
 
             if error_indication:
-                _LOGGER.error("SNMP error indication: %s", error_indication)
+                # No (usable) answer at all, e.g. a timeout
+                self._connected = False
+                _LOGGER.debug("SNMP error indication for %s: %s", address, error_indication)
                 return None
+
+            # The agent answered, so the device is reachable
+            self._connected = True
+
             if error_status:
-                _LOGGER.error(
+                _LOGGER.debug(
                     "SNMP error %s at %s",
                     error_status.prettyPrint(),
                     error_index and var_binds[int(error_index) - 1][0] or "?",
                 )
                 return None
             if var_binds:
-                return var_binds[0][1]  # Return just the value
+                value = var_binds[0][1]
+                if _is_missing(value):
+                    return None
+                return value
             return None
 
         except Exception as err:
             _LOGGER.error("SNMP read failed for OID %s: %s", address, err)
             return None
-            
-    async def walk(self, base_oid: str) -> list[Any]:
-        """Perform SNMP walk on subtree.
-        
-        - Returns list of values if leaf node (single item)
-        - Returns list of (oid, value) tuples for subtree items
-        - Ignores 'No Such Instance' on base OID get
+
+    async def walk(self, base_oid: str) -> list[tuple[str, str]]:
+        """Perform SNMP walk on a subtree.
+
+        Returns a list of (oid, value) text tuples. If base_oid is itself a
+        leaf, its own value is the first item.
         """
         await self._ensure_engine()
         if not base_oid or not base_oid.strip():
             _LOGGER.debug("SNMP walk no oid %s", base_oid)
             return []
-    
-        results = []
-    
+
+        base_oid = base_oid.strip()
+        results: list[tuple[str, str]] = []
+
         try:
-            # Step 1: Try GET on the base OID itself (for leaf nodes)
-            error_indication, error_status, error_index, var_binds = await get_cmd(
-                self._engine,
-                self._community_data,
-                self._transport,
-                self._context,
-                ObjectType(ObjectIdentity(base_oid)),
-            )
-    
-            # Only add the base value if GET succeeded (skip on 'No Such Instance')
-            if not error_indication and not error_status and var_binds:
-                _, value = var_binds[0]
+            # Step 1: GET on the base OID itself (for leaf nodes)
+            value = await self.read(base_oid)
+            if value is not None:
                 pretty_value = value.prettyPrint() if hasattr(value, 'prettyPrint') else str(value)
-                if "No Such Instance currently exists at this OID" not in pretty_value:
-                  results.append(pretty_value)  # Just the value, no OID
-    
-            # Step 2: Normal walk for subtree (always include OID + value)
+                results.append((base_oid, pretty_value))
+            elif not self._connected:
+                # No answer at all - a walk would only run into more timeouts
+                return results
+
+            # Step 2: walk the subtree
             iterator = walk_cmd(
                 self._engine,
                 self._community_data,
@@ -242,27 +314,42 @@ class SNMPClient(BaseProtocolClient):
                 lexicographicMode=False,
                 ignoreNonIncreasingOid=True,
             )
-    
+
             async for error_indication, error_status, error_index, var_binds in iterator:
                 if error_indication:
-                    _LOGGER.error("SNMP walk error indication: %s", error_indication)
+                    _LOGGER.debug("SNMP walk error indication: %s", error_indication)
                     break
                 if error_status:
                     break  # Normal end of MIB
                 for var_bind in var_binds:
                     oid, value = var_bind
+                    if _is_missing(value):
+                        continue
                     pretty_oid = oid.prettyPrint()
                     pretty_value = value.prettyPrint() if hasattr(value, 'prettyPrint') else str(value)
                     results.append((pretty_oid, pretty_value))
-    
+
         except Exception as err:
             _LOGGER.error("SNMP walk failed for %s: %s", base_oid, err)
-    
+
         return results
-        
+
     async def write(self, address: str, value: Any, **kwargs) -> bool:
-        """Write to a single OID."""
+        """Write to a single OID.
+
+        Kwargs:
+            data_type: entity data type ("integer", "string", "gauge32", ...)
+        """
         await self._ensure_engine()
+
+        try:
+            snmp_value = to_snmp_value(value, kwargs.get("data_type"))
+        except (TypeError, ValueError) as err:
+            _LOGGER.error(
+                "SNMP write: cannot convert %r to %s for OID %s: %s",
+                value, kwargs.get("data_type"), address, err,
+            )
+            return False
 
         try:
             error_indication, error_status, error_index, var_binds = await set_cmd(
@@ -270,7 +357,7 @@ class SNMPClient(BaseProtocolClient):
                 self._community_data,
                 self._transport,
                 self._context,
-                ObjectType(ObjectIdentity(address), value),
+                ObjectType(ObjectIdentity(address), snmp_value),
             )
 
             if error_indication:
