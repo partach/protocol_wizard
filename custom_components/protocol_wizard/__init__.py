@@ -966,7 +966,10 @@ async def async_setup_services(hass: HomeAssistant) -> None:
     """Set up protocol-agnostic services."""
 
     def _admin_only(handler):
-        """Only let administrators (and automations/scripts) call a service.
+        """Only let administrators and automations call a service.
+
+        A script started by a user runs as that user, so it needs an
+        administrator too.
 
         These services read and write arbitrary registers, OIDs, topics and
         BACnet properties and change the configuration, so they are not for

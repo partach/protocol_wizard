@@ -1,8 +1,15 @@
 ## Changelog
 
-### [Unreleased] - Bug and security fixes
+### [0.7.8] - Bug and security fixes
+Please check after updating
+- Modbus entities with word order "little" show different values: the setting was ignored before and now works
+- Offline devices show "unavailable" instead of "unknown"; check automations that test for "unknown"
+- Users who are not administrators can no longer call the services, also not through a script they start themselves. Automations keep working
+- Writable BACnet binary objects are now a switch instead of a number
+- Format strings with anything other than the supported placeholders are ignored
+
 Security
-- The services (read/write register, SNMP, MQTT, BACnet, add entity) can only be called by administrators (automations and scripts are not affected) and now validate their input
+- The services (read/write register, SNMP, MQTT, BACnet, add entity) can only be called by administrators and automations, and now validate their input
 - Format strings are restricted to `{value}`, `{d} {h} {m} {s}`, `{upper}` and `{lower}`; anything else is ignored
 - The card no longer loads its Lit library from a CDN: it is shipped with the integration (`lit.min.js`)
 - MQTT: optional TLS; publishing to wildcard topics is refused; every hub uses its own client ID
@@ -19,6 +26,7 @@ Fixes
 - Card: BACnet errors are shown, a failed read no longer offers "Create entity", detected Modbus register type is used
 - Entity names must be unique per device (they showed each other's value); optional fields can be emptied again when editing
 - Missing texts for errors and messages in the configuration dialogs
+- Browsers load the new card after an update without clearing the cache (the version is part of the card's URL)
 
 ### [0.7.7] - Duplicate dashboard resource fix
 - Fixes a second card resource being added on every restart with HA 2026.11, where the Marketplace moves `/hacsfiles/...` to `/local/community/...`
