@@ -1,4 +1,5 @@
 """Config flow for Protocol Wizard."""
+import copy
 import logging
 from typing import Any
 import serial.tools.list_ports
@@ -7,7 +8,7 @@ import asyncio
 from homeassistant import config_entries
 from homeassistant.helpers import selector
 from homeassistant.data_entry_flow import FlowResult
-from homeassistant.config_entries import ConfigEntry
+from homeassistant.config_entries import ConfigEntry, ConfigEntryState
 from homeassistant.core import callback
 from pymodbus.client import AsyncModbusSerialClient, AsyncModbusTcpClient, AsyncModbusUdpClient
 from .protocols.mqtt import CONF_BROKER, DEFAULT_PORT, CONF_USERNAME, CONF_PASSWORD, CONF_TLS
@@ -50,6 +51,83 @@ from .protocols import ProtocolRegistry
 from .template_utils import get_available_templates, get_template_dropdown_choices, load_template
 
 _LOGGER = logging.getLogger(__name__)
+
+BAUDRATES = [1200, 2400, 4800, 9600, 19200, 38400, 57600, 115200]
+# Time for a gateway or serial port to release a closed connection
+_RELEASE_DELAY = 1
+_PORT_NUMBER = vol.All(vol.Coerce(int), vol.Range(min=1, max=65535))
+
+
+# ----------------------------------------------------------------------------
+# Shared by the first setup and "Reconfigure", so both always agree
+# ----------------------------------------------------------------------------
+
+def _modbus_unique_id(data: dict[str, Any]) -> str:
+    """Unique ID of a Modbus hub: the bus it is connected to."""
+    if data.get(CONF_CONNECTION_TYPE, CONNECTION_TYPE_SERIAL) == CONNECTION_TYPE_SERIAL:
+        return f"modbus_serial_{data[CONF_SERIAL_PORT]}"
+    return f"modbus_ip_{data[CONF_HOST]}_{data[CONF_PORT]}"
+
+
+def _snmp_unique_id(data: dict[str, Any]) -> str:
+    return f"snmp_{data[CONF_HOST]}_{data[CONF_PORT]}"
+
+
+def _mqtt_unique_id(data: dict[str, Any]) -> str:
+    return f"mqtt_{data[CONF_BROKER]}_{data[CONF_PORT]}"
+
+
+def _bacnet_unique_id(host: str, port: int, device_id: int) -> str:
+    return f"bacnet_{host}_{port}_{device_id}"
+
+
+def _snmp_title(host: str) -> str:
+    return f"SNMP {host}"
+
+
+def _mqtt_title(broker: str) -> str:
+    return f"MQTT {broker}"
+
+
+def _bacnet_title(host: str) -> str:
+    return f"BACnet Network ({host})"
+
+
+def _modbus_ip_schema(current: dict[str, Any] | None = None) -> vol.Schema:
+    """Form for a Modbus TCP/UDP connection, filled with the current values."""
+    current = current or {}
+    return vol.Schema({
+        vol.Required(CONF_HOST, default=current.get(CONF_HOST, vol.UNDEFINED)): str,
+        vol.Required(CONF_PORT, default=current.get(CONF_PORT, DEFAULT_TCP_PORT)): _PORT_NUMBER,
+        vol.Required(CONF_IP, default=current.get(CONF_IP) or CONNECTION_TYPE_TCP): selector.SelectSelector(
+            selector.SelectSelectorConfig(
+                options=[
+                    selector.SelectOptionDict(value=CONNECTION_TYPE_TCP, label="TCP"),
+                    selector.SelectOptionDict(value=CONNECTION_TYPE_UDP, label="UDP"),
+                ],
+                mode=selector.SelectSelectorMode.DROPDOWN,
+            )
+        ),
+    })
+
+
+def _snmp_version_selector() -> selector.SelectSelector:
+    return selector.SelectSelector(
+        selector.SelectSelectorConfig(
+            options=[
+                selector.SelectOptionDict(value="1", label="SNMPv1"),
+                selector.SelectOptionDict(value="2c", label="SNMPv2c"),
+            ],
+            mode=selector.SelectSelectorMode.DROPDOWN,
+        )
+    )
+
+
+def _password_selector() -> selector.TextSelector:
+    return selector.TextSelector(
+        selector.TextSelectorConfig(type=selector.TextSelectorType.PASSWORD)
+    )
+
 
 class ProtocolWizardConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     """Handle config flow for Protocol Wizard."""
@@ -164,20 +242,38 @@ class ProtocolWizardConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     # MODBUS CONFIG FLOW — Step 2: Connection details
     # ================================================================
 
+    async def _modbus_serial_schema(self, current: dict[str, Any] | None = None) -> vol.Schema:
+        """Form for a Modbus serial connection, filled with the current values."""
+        current = current or {}
+        ports = await self.hass.async_add_executor_job(serial.tools.list_ports.comports)
+        labels = {
+            port.device: f"{port.device} - {port.description or 'Unknown'}"
+                         + (f" ({port.manufacturer})" if port.manufacturer else "")
+            for port in ports
+        }
+        # Keep the current port selectable, also when its adapter is unplugged
+        if current.get(CONF_SERIAL_PORT):
+            labels.setdefault(current[CONF_SERIAL_PORT], current[CONF_SERIAL_PORT])
+
+        return vol.Schema({
+            vol.Required(CONF_SERIAL_PORT, default=current.get(CONF_SERIAL_PORT, vol.UNDEFINED)): selector.SelectSelector(
+                selector.SelectSelectorConfig(
+                    options=[
+                        selector.SelectOptionDict(value=device, label=label)
+                        for device, label in sorted(labels.items())
+                    ],
+                    mode=selector.SelectSelectorMode.DROPDOWN
+                )
+            ),
+            vol.Required(CONF_BAUDRATE, default=current.get(CONF_BAUDRATE, DEFAULT_BAUDRATE)): vol.In(BAUDRATES),
+            vol.Required(CONF_PARITY, default=current.get(CONF_PARITY, DEFAULT_PARITY)): vol.In(["N", "E", "O"]),
+            vol.Required(CONF_STOPBITS, default=current.get(CONF_STOPBITS, DEFAULT_STOPBITS)): vol.In([1, 2]),
+            vol.Required(CONF_BYTESIZE, default=current.get(CONF_BYTESIZE, DEFAULT_BYTESIZE)): vol.In([7, 8]),
+        })
+
     async def async_step_modbus_serial(self, user_input: dict[str, Any] | None = None) -> FlowResult:
         """Modbus Step 2a: Serial-specific settings."""
         errors = {}
-
-        ports = await self.hass.async_add_executor_job(serial.tools.list_ports.comports)
-        port_options = [
-            selector.SelectOptionDict(
-                value=port.device,
-                label=f"{port.device} - {port.description or 'Unknown'}"
-                      + (f" ({port.manufacturer})" if port.manufacturer else ""),
-            )
-            for port in ports
-        ]
-        port_options.sort(key=lambda opt: opt["value"])
 
         if user_input is not None:
             self._data.update({
@@ -192,18 +288,7 @@ class ProtocolWizardConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
         return self.async_show_form(
             step_id="modbus_serial",
-            data_schema=vol.Schema({
-                vol.Required(CONF_SERIAL_PORT): selector.SelectSelector(
-                    selector.SelectSelectorConfig(
-                        options=port_options,
-                        mode=selector.SelectSelectorMode.DROPDOWN
-                    )
-                ),
-                vol.Required(CONF_BAUDRATE, default=DEFAULT_BAUDRATE): vol.In([1200, 2400, 4800, 9600, 19200, 38400, 57600, 115200]),
-                vol.Required(CONF_PARITY, default=DEFAULT_PARITY): vol.In(["N", "E", "O"]),
-                vol.Required(CONF_STOPBITS, default=DEFAULT_STOPBITS): vol.In([1, 2]),
-                vol.Required(CONF_BYTESIZE, default=DEFAULT_BYTESIZE): vol.In([7, 8]),
-            }),
+            data_schema=await self._modbus_serial_schema(),
             errors=errors,
         )
 
@@ -222,21 +307,7 @@ class ProtocolWizardConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
         return self.async_show_form(
             step_id="modbus_ip",
-            data_schema=vol.Schema({
-                vol.Required(CONF_HOST): str,
-                vol.Required(CONF_PORT, default=DEFAULT_TCP_PORT): vol.All(
-                    vol.Coerce(int), vol.Range(min=1, max=65535)
-                ),
-                vol.Required(CONF_IP, default=CONNECTION_TYPE_TCP): selector.SelectSelector(
-                    selector.SelectSelectorConfig(
-                        options=[
-                            selector.SelectOptionDict(value=CONNECTION_TYPE_TCP, label="TCP"),
-                            selector.SelectOptionDict(value=CONNECTION_TYPE_UDP, label="UDP"),
-                        ],
-                        mode=selector.SelectSelectorMode.DROPDOWN,
-                    )
-                ),
-            }),
+            data_schema=_modbus_ip_schema(),
             errors=errors,
         )
 
@@ -273,11 +344,7 @@ class ProtocolWizardConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             final_data[CONF_FIRST_REG_SIZE] = user_input.get(CONF_FIRST_REG_SIZE, 1)
 
             # Set unique ID based on connection - must be outside try/except to properly abort
-            if final_data.get(CONF_CONNECTION_TYPE) == CONNECTION_TYPE_SERIAL:
-                unique_id = f"modbus_serial_{final_data[CONF_SERIAL_PORT]}"
-            else:
-                unique_id = f"modbus_ip_{final_data[CONF_HOST]}_{final_data[CONF_PORT]}"
-            await self.async_set_unique_id(unique_id)
+            await self.async_set_unique_id(_modbus_unique_id(final_data))
             self._abort_if_unique_id_configured()
 
             try:
@@ -459,8 +526,7 @@ class ProtocolWizardConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             }
 
             # Set unique ID based on host - must be outside try/except to properly abort
-            unique_id = f"snmp_{final_data[CONF_HOST]}_{final_data[CONF_PORT]}"
-            await self.async_set_unique_id(unique_id)
+            await self.async_set_unique_id(_snmp_unique_id(final_data))
             self._abort_if_unique_id_configured()
 
             try:
@@ -474,7 +540,7 @@ class ProtocolWizardConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     options[CONF_TEMPLATE] = user_input[CONF_TEMPLATE]
 
                 return self.async_create_entry(
-                    title=f"SNMP {final_data[CONF_HOST]}",
+                    title=_snmp_title(final_data[CONF_HOST]),
                     data=final_data,
                     options=options,
                 )
@@ -497,15 +563,7 @@ class ProtocolWizardConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 vol.Coerce(int), vol.Range(min=1, max=65535)
             ),
             vol.Required("community", default="public"): str,
-            vol.Required("version", default="2c"): selector.SelectSelector(
-                selector.SelectSelectorConfig(
-                    options=[
-                        selector.SelectOptionDict(value="1", label="SNMPv1"),
-                        selector.SelectOptionDict(value="2c", label="SNMPv2c"),
-                    ],
-                    mode=selector.SelectSelectorMode.DROPDOWN,
-                )
-            ),
+            vol.Required("version", default="2c"): _snmp_version_selector(),
             vol.Optional(CONF_UPDATE_INTERVAL, default=30): vol.All(
                 vol.Coerce(int),
                 vol.Range(min=10, max=300),
@@ -736,8 +794,7 @@ class ProtocolWizardConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             network_number = self._data.get("network_number", 0)
 
             # Set unique ID based on host and device
-            unique_id = f"bacnet_{host}_{port}_{device_id}"
-            await self.async_set_unique_id(unique_id)
+            await self.async_set_unique_id(_bacnet_unique_id(host, port, device_id))
             self._abort_if_unique_id_configured()
 
             # Test connection: open the BACnet/IP port and check that the device
@@ -760,7 +817,7 @@ class ProtocolWizardConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                         device_config["template"] = template_name
 
                     return self.async_create_entry(
-                        title=f"BACnet Network ({host})",
+                        title=_bacnet_title(host),
                         data={
                             CONF_PROTOCOL: CONF_PROTOCOL_BACNET,
                             CONF_NAME: "BACnet Network",
@@ -849,8 +906,7 @@ class ProtocolWizardConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             }
 
             # Set unique ID based on broker - must be outside try/except to properly abort
-            unique_id = f"mqtt_{final_data[CONF_BROKER]}_{final_data[CONF_PORT]}"
-            await self.async_set_unique_id(unique_id)
+            await self.async_set_unique_id(_mqtt_unique_id(final_data))
             self._abort_if_unique_id_configured()
 
             try:
@@ -864,7 +920,7 @@ class ProtocolWizardConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     options[CONF_TEMPLATE] = user_input[CONF_TEMPLATE]
 
                 return self.async_create_entry(
-                    title=f"MQTT {final_data[CONF_BROKER]}",
+                    title=_mqtt_title(final_data[CONF_BROKER]),
                     data=final_data,
                     options=options,
                 )
@@ -887,9 +943,7 @@ class ProtocolWizardConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 vol.Coerce(int), vol.Range(min=1, max=65535)
             ),
             vol.Optional(CONF_USERNAME): str,
-            vol.Optional(CONF_PASSWORD): selector.TextSelector(
-                selector.TextSelectorConfig(type=selector.TextSelectorType.PASSWORD)
-            ),
+            vol.Optional(CONF_PASSWORD): _password_selector(),
             # Encrypts the connection; the broker certificate must be trusted
             # by the system (port is usually 8883)
             vol.Optional(CONF_TLS, default=False): bool,
@@ -954,3 +1008,296 @@ class ProtocolWizardConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     await client.disconnect()
                 except Exception as err:
                     _LOGGER.debug("Error disconnecting MQTT client: %s", err)
+
+    # ================================================================
+    # RECONFIGURE — change the connection of an existing hub
+    # ================================================================
+    # Devices, entities and their history stay: their IDs are based on the
+    # config entry, not on the address.
+
+    async def async_step_reconfigure(self, user_input: dict[str, Any] | None = None) -> FlowResult:
+        """Show the connection form that belongs to this hub."""
+        entry = self._get_reconfigure_entry()
+        self._protocol = entry.data.get(CONF_PROTOCOL) or CONF_PROTOCOL_MODBUS
+
+        if self._protocol == CONF_PROTOCOL_SNMP:
+            return await self.async_step_reconfigure_snmp()
+        if self._protocol == CONF_PROTOCOL_MQTT:
+            return await self.async_step_reconfigure_mqtt()
+        if self._protocol == CONF_PROTOCOL_BACNET:
+            return await self.async_step_reconfigure_bacnet()
+        if entry.data.get(CONF_CONNECTION_TYPE, CONNECTION_TYPE_SERIAL) == CONNECTION_TYPE_SERIAL:
+            return await self.async_step_reconfigure_modbus_serial()
+        return await self.async_step_reconfigure_modbus_ip()
+
+    def _used_by_other_hub(self, unique_id: str) -> bool:
+        """True if another hub already uses this connection."""
+        entry_id = self._get_reconfigure_entry().entry_id
+        return any(
+            other.unique_id == unique_id and other.entry_id != entry_id
+            for other in self.hass.config_entries.async_entries(DOMAIN)
+        )
+
+    def _finish_reconfigure(
+        self,
+        unique_id: str,
+        data: dict[str, Any],
+        *,
+        options: dict[str, Any] | None = None,
+        old_title: str | None = None,
+        new_title: str | None = None,
+    ) -> FlowResult:
+        """Save the new connection and restart the hub with it."""
+        entry = self._get_reconfigure_entry()
+        changes: dict[str, Any] = {"data": data, "unique_id": unique_id}
+        if options is not None:
+            changes["options"] = options
+        # Some hubs are named after their address. Follow the change, unless the
+        # user gave the hub a name of their own.
+        if new_title and entry.title == old_title:
+            changes["title"] = new_title
+
+        self.hass.config_entries.async_update_entry(entry, **changes)
+        self.hass.config_entries.async_schedule_reload(entry.entry_id)
+        return self.async_abort(reason="reconfigure_successful")
+
+    async def _async_modbus_reachable(self, data: dict[str, Any], same_endpoint: bool) -> bool:
+        """Test the new Modbus connection of an existing hub.
+
+        The running hub keeps its serial port locked, and many gateways accept
+        only one connection. So when the port or host itself does not change,
+        pause the hub during the test and start it again if the test fails.
+        """
+        entry = self._get_reconfigure_entry()
+        slaves = entry.options.get(CONF_SLAVES) or [{}]
+        test_data = {
+            **data,
+            CONF_SLAVE_ID: slaves[0].get("slave_id", data.get(CONF_SLAVE_ID, DEFAULT_SLAVE_ID)),
+            CONF_FIRST_REG: 0,
+            CONF_FIRST_REG_SIZE: 1,
+        }
+
+        paused = False
+        if same_endpoint and entry.state is ConfigEntryState.LOADED:
+            paused = await self.hass.config_entries.async_unload(entry.entry_id)
+            await asyncio.sleep(_RELEASE_DELAY)
+        try:
+            await self._async_test_modbus_connection(test_data)
+        except Exception as err:
+            _LOGGER.warning("Modbus connection test failed: %s", err)
+            if paused:
+                await self.hass.config_entries.async_setup(entry.entry_id)
+            return False
+        if paused:
+            await asyncio.sleep(_RELEASE_DELAY)
+        return True
+
+    async def async_step_reconfigure_modbus_ip(self, user_input: dict[str, Any] | None = None) -> FlowResult:
+        """Change the address of a Modbus TCP/UDP hub."""
+        entry = self._get_reconfigure_entry()
+        errors = {}
+
+        if user_input is not None:
+            user_input[CONF_HOST] = user_input[CONF_HOST].strip()
+            data = {**entry.data, **user_input}
+            unique_id = _modbus_unique_id(data)
+
+            if not data[CONF_HOST]:
+                errors[CONF_HOST] = "required"
+            elif self._used_by_other_hub(unique_id):
+                errors["base"] = "already_configured"
+            elif await self._async_modbus_reachable(
+                data, same_endpoint=data[CONF_HOST] == entry.data.get(CONF_HOST)
+            ):
+                return self._finish_reconfigure(unique_id, data)
+            else:
+                errors["base"] = "cannot_connect"
+
+        return self.async_show_form(
+            step_id="reconfigure_modbus_ip",
+            data_schema=_modbus_ip_schema(user_input or entry.data),
+            errors=errors,
+        )
+
+    async def async_step_reconfigure_modbus_serial(self, user_input: dict[str, Any] | None = None) -> FlowResult:
+        """Change the serial port or its settings of a Modbus hub."""
+        entry = self._get_reconfigure_entry()
+        errors = {}
+
+        if user_input is not None:
+            data = {**entry.data, CONF_CONNECTION_TYPE: CONNECTION_TYPE_SERIAL, **user_input}
+            unique_id = _modbus_unique_id(data)
+
+            if self._used_by_other_hub(unique_id):
+                errors["base"] = "already_configured"
+            elif await self._async_modbus_reachable(
+                data, same_endpoint=data[CONF_SERIAL_PORT] == entry.data.get(CONF_SERIAL_PORT)
+            ):
+                return self._finish_reconfigure(unique_id, data)
+            else:
+                errors["base"] = "cannot_connect"
+
+        return self.async_show_form(
+            step_id="reconfigure_modbus_serial",
+            data_schema=await self._modbus_serial_schema(user_input or entry.data),
+            errors=errors,
+        )
+
+    async def async_step_reconfigure_snmp(self, user_input: dict[str, Any] | None = None) -> FlowResult:
+        """Change the address or community of an SNMP device."""
+        entry = self._get_reconfigure_entry()
+        errors = {}
+
+        if user_input is not None:
+            user_input[CONF_HOST] = user_input[CONF_HOST].strip()
+            data = {**entry.data, **user_input}
+            unique_id = _snmp_unique_id(data)
+
+            if not data[CONF_HOST]:
+                errors[CONF_HOST] = "required"
+            elif self._used_by_other_hub(unique_id):
+                errors["base"] = "already_configured"
+            else:
+                try:
+                    await self._async_test_snmp_connection(data)
+                    return self._finish_reconfigure(
+                        unique_id,
+                        data,
+                        old_title=_snmp_title(entry.data.get(CONF_HOST, "")),
+                        new_title=_snmp_title(data[CONF_HOST]),
+                    )
+                except Exception as err:
+                    _LOGGER.warning("SNMP connection test failed: %s", err)
+                    errors["base"] = "cannot_connect"
+
+        current = user_input or entry.data
+        return self.async_show_form(
+            step_id="reconfigure_snmp",
+            data_schema=vol.Schema({
+                vol.Required(CONF_HOST, default=current.get(CONF_HOST, vol.UNDEFINED)): str,
+                vol.Required(CONF_PORT, default=current.get(CONF_PORT, 161)): _PORT_NUMBER,
+                vol.Required("community", default=current.get("community", "public")): str,
+                vol.Required("version", default=current.get("version", "2c")): _snmp_version_selector(),
+            }),
+            errors=errors,
+        )
+
+    async def async_step_reconfigure_mqtt(self, user_input: dict[str, Any] | None = None) -> FlowResult:
+        """Change the broker address or credentials of an MQTT hub."""
+        entry = self._get_reconfigure_entry()
+        errors = {}
+
+        if user_input is not None:
+            user_input[CONF_BROKER] = user_input[CONF_BROKER].strip()
+            username = user_input.get(CONF_USERNAME, "")
+            # The stored password is never shown. Empty means "keep it", and
+            # without a user name there is no password either.
+            password = user_input.get(CONF_PASSWORD) or entry.data.get(CONF_PASSWORD, "")
+            data = {
+                **entry.data,
+                **user_input,
+                CONF_USERNAME: username,
+                CONF_PASSWORD: password if username else "",
+            }
+            unique_id = _mqtt_unique_id(data)
+
+            if not data[CONF_BROKER]:
+                errors[CONF_BROKER] = "required"
+            elif self._used_by_other_hub(unique_id):
+                errors["base"] = "already_configured"
+            else:
+                try:
+                    await self._async_test_mqtt_connection(data)
+                    return self._finish_reconfigure(
+                        unique_id,
+                        data,
+                        old_title=_mqtt_title(entry.data.get(CONF_BROKER, "")),
+                        new_title=_mqtt_title(data[CONF_BROKER]),
+                    )
+                except Exception as err:
+                    _LOGGER.warning("MQTT connection test failed: %s", err)
+                    errors["base"] = "cannot_connect"
+
+        current = user_input or entry.data
+        return self.async_show_form(
+            step_id="reconfigure_mqtt",
+            data_schema=vol.Schema({
+                vol.Required(CONF_BROKER, default=current.get(CONF_BROKER, vol.UNDEFINED)): str,
+                vol.Required(CONF_PORT, default=current.get(CONF_PORT, DEFAULT_PORT)): _PORT_NUMBER,
+                vol.Optional(
+                    CONF_USERNAME,
+                    description={"suggested_value": current.get(CONF_USERNAME, "")},
+                ): str,
+                vol.Optional(CONF_PASSWORD): _password_selector(),
+                vol.Required(CONF_TLS, default=bool(current.get(CONF_TLS, False))): bool,
+            }),
+            errors=errors,
+        )
+
+    async def async_step_reconfigure_bacnet(self, user_input: dict[str, Any] | None = None) -> FlowResult:
+        """Change the address of a BACnet device."""
+        entry = self._get_reconfigure_entry()
+        errors = {}
+        devices = copy.deepcopy(list(entry.options.get("bacnet_devices", [])))
+        # A hub has one device; its address is part of the options
+        device = devices[0] if devices else {}
+        old_host = device.get("address", "")
+
+        if user_input is not None:
+            host = user_input[CONF_HOST] = user_input[CONF_HOST].strip()
+            port = user_input[CONF_PORT]
+            device_id = user_input["device_id"]
+            network_number = user_input.get("network_number", 0)
+            unique_id = _bacnet_unique_id(host, port, device_id)
+
+            if not host:
+                errors[CONF_HOST] = "required"
+            elif self._used_by_other_hub(unique_id):
+                errors["base"] = "already_configured"
+            elif await self._async_bacnet_reachable(host, device_id, port, network_number):
+                device.update({"address": host, "port": port, "device_id": device_id})
+                device.setdefault("entities", [])
+                return self._finish_reconfigure(
+                    unique_id,
+                    {**entry.data, CONF_PORT: port, "network_number": network_number},
+                    options={**entry.options, "bacnet_devices": devices or [device]},
+                    old_title=_bacnet_title(old_host),
+                    new_title=_bacnet_title(host),
+                )
+            else:
+                errors["base"] = "cannot_connect"
+
+        current = user_input or {
+            CONF_HOST: old_host or vol.UNDEFINED,
+            CONF_PORT: device.get("port", entry.data.get(CONF_PORT, 47808)),
+            "device_id": device.get("device_id", vol.UNDEFINED),
+            "network_number": entry.data.get("network_number"),
+        }
+        return self.async_show_form(
+            step_id="reconfigure_bacnet",
+            data_schema=vol.Schema({
+                vol.Required(CONF_HOST, default=current[CONF_HOST]): str,
+                vol.Required("device_id", default=current["device_id"]): vol.All(
+                    vol.Coerce(int), vol.Range(min=0, max=4194303)
+                ),
+                vol.Required(CONF_PORT, default=current[CONF_PORT]): _PORT_NUMBER,
+                vol.Optional(
+                    "network_number",
+                    description={"suggested_value": current.get("network_number") or None},
+                ): vol.All(vol.Coerce(int), vol.Range(min=0, max=65535)),
+            }),
+            errors=errors,
+        )
+
+    async def _async_bacnet_reachable(self, host: str, device_id: int, port: int, network_number: int) -> bool:
+        """True if a BACnet device answers at this address."""
+        from .protocols.bacnet.client import BACnetClient
+
+        client = BACnetClient(self.hass, host, device_id, port, network_number)
+        try:
+            return await client.connect() and await client.probe()
+        except Exception as err:
+            _LOGGER.warning("BACnet connection test failed: %s", err)
+            return False
+        finally:
+            await client.disconnect()

@@ -97,6 +97,11 @@ Too many resistors degrade the signal; none can cause reflections and errors.
   <br><em>Simple device setup</em>
 </p>
 
+### Changing the Address of an Existing Hub
+Did your device get another IP address (or serial port)? No need to add it again:
+**Settings → Devices & Services → Protocol Wizard → ⋮ (next to the hub) → Reconfigure**.
+Devices, entities and their history are kept. The device must be reachable at the new address, because the connection is tested first.
+
 ### Step 3: Explore with the Card (Recommended for Discovery)
 Add the **Protocol Wizard Card** to a dashboard:
 - Edit dashboard → Add card → Search for **"Protocol Wizard Card"**
