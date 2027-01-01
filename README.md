@@ -1,9 +1,8 @@
 # Protocol Wizard for Home Assistant
 [![Home Assistant](https://img.shields.io/badge/Home_Assistant-00A1DF?style=flat-square&logo=home-assistant&logoColor=white)](https://www.home-assistant.io)
-[![HACS](https://img.shields.io/badge/HACS-Default-41BDF5?style=flat-square)](https://hacs.xyz)
-[![HACS Action](https://img.shields.io/github/actions/workflow/status/partach/protocol_wizard/validate-hacs.yml?label=HACS%20Action&style=flat-square)](https://github.com/partach/protocol_wizard/actions)
+[![Marketplace](https://img.shields.io/badge/Marketplace-Custom_repository-41BDF5?style=flat-square)](https://www.home-assistant.io/integrations/marketplace/)
+[![Validation](https://img.shields.io/github/actions/workflow/status/partach/protocol_wizard/validate-hacs.yml?label=Validation&style=flat-square)](https://github.com/partach/protocol_wizard/actions/workflows/validate-hacs.yml)
 [![License](https://img.shields.io/github/license/partach/protocol_wizard?color=ffca28&style=flat-square)](https://github.com/partach/protocol_wizard/blob/main/LICENSE)
-[![HACS validated](https://img.shields.io/badge/HACS-validated-41BDF5?style=flat-square)](https://github.com/hacs/integration)
 
 The Protocol Wizard helps you build your home assistant devices without need for any yaml!<br>
 See [DOCUMENTATION](https://github.com/partach/protocol_wizard/wiki) for details
@@ -44,18 +43,30 @@ All run-time!
 
 ## Installation
 
-### Option 1: HACS (Recommended — coming soon)
-Once available in HACS default repository, install with one click.
+### Option 1: Marketplace (Recommended)
+The [Marketplace](https://www.home-assistant.io/integrations/marketplace/) is built into Home Assistant 2026.11 and newer. It replaces HACS.
+
+Protocol Wizard is not in the default catalog yet, so add it with its link. The Marketplace asks you to connect a (free) GitHub account for this.
+
+[![Open your Home Assistant instance and open a repository in the Marketplace.](https://my.home-assistant.io/badges/marketplace_repository.svg)](https://my.home-assistant.io/redirect/marketplace_repository/?owner=partach&repository=protocol_wizard&category=integration)
+
+Use the button above, or do it by hand:
+1. Go to **Settings → Marketplace** and select **Add from link** (upper-right corner)
+2. Under **GitHub link**, enter `https://github.com/partach/protocol_wizard` and select **Add**
+3. Open the **Protocol Wizard** page and select **Install**
+4. Restart Home Assistant if it asks for it (see **Settings → System → Repairs**)
+5. Go to **Settings → Devices & Services → + Add Integration** → search for **Protocol Wizard**
+
+**Coming from HACS?** You don't need to do anything: Home Assistant 2026.11 moves your installation to the Marketplace, and updates keep coming.<br>
+**Home Assistant older than 2026.11?** There is no Marketplace yet; use Option 2, or add the same link as a custom repository in HACS.
 
 ### Option 2: Manual Install
-1. Go to **HACS → Integrations → ⋮ → Custom repositories**
-2. Add repository:  
-   URL: `https://github.com/partach/protocol_wizard`  
-   Category: **Integration**
-3. Click **Add**
-4. Go to devices and service, add integration, Search for "Protocol Wizard" and install.
-5. **Restart Home Assistant**
-6. Go to **Settings → Devices & Services → + Add Integration** → Search for **Protocol Wizard**
+1. Download the [latest release](https://github.com/partach/protocol_wizard/releases/latest) (Source code) and unpack it
+2. Copy the folder `custom_components/protocol_wizard` to the `custom_components` folder in your Home Assistant configuration folder
+3. **Restart Home Assistant**
+4. Go to **Settings → Devices & Services → + Add Integration** → search for **Protocol Wizard**
+
+You have to repeat steps 1-3 yourself for every update.
 
 > The included Lovelace card is automatically registered on startup.  
 > A browser refresh may be needed the first time to see it.
