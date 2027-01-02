@@ -392,6 +392,17 @@ class TestShippedFiles:
         for path in (COMPONENT / "translations").glob("*.json"):
             json.loads(path.read_text(encoding="utf-8"))
 
+    def test_every_config_step_and_field_has_a_text(self):
+        """A step without texts shows raw keys in the dialog."""
+        config = json.loads((COMPONENT / "translations" / "en.json").read_text())["config"]
+        source = (COMPONENT / "config_flow.py").read_text()
+        steps = set(re.findall(r'step_id="([a-z_]+)"', source))
+        assert {"reconfigure_modbus_ip", "reconfigure_modbus_serial", "reconfigure_snmp",
+                "reconfigure_mqtt", "reconfigure_bacnet"} <= steps
+        assert steps <= set(config["step"])
+        assert {"host", "port", "IP"} <= set(config["step"]["reconfigure_modbus_ip"]["data"])
+        assert {"reconfigure_successful", "already_configured"} <= set(config["abort"])
+
     def test_translation_texts_pass_hassfest_rules(self):
         """Hassfest: braces only around identifier placeholders, never quoted, no HTML."""
         def texts(node, path=""):

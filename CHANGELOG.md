@@ -1,5 +1,10 @@
 ## Changelog
 
+### [Unreleased] - Change the address of an existing hub
+- New "Reconfigure" option for every hub: change the IP address, port, serial port or login without adding the hub again. Devices, entities and their history are kept
+- The new connection is tested first; if the test fails nothing is changed
+- Hubs that are named after their address (SNMP, MQTT, BACnet) get the new address in their name, unless you renamed them
+
 ### [0.7.8] - Bug and security fixes
 Please check after updating
 - Modbus entities with word order "little" show different values: the setting was ignored before and now works

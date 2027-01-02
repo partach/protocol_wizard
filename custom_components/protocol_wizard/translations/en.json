@@ -35,7 +35,7 @@
         "data": {
           "host": "Host / IP Address",
           "port": "Port",
-          "transport_type": "Transport Type"
+          "IP": "Transport Type"
         }
       },
       "modbus_device": {
@@ -115,6 +115,64 @@
           "port": "Usually 1883, or 8883 with TLS",
           "tls": "The broker's certificate must be trusted by the system"
         }
+      },
+      "reconfigure_modbus_ip": {
+        "title": "Change Modbus connection",
+        "description": "Devices, entities and their history are kept. The hub restarts with the new settings.",
+        "data": {
+          "host": "Host / IP Address",
+          "port": "Port",
+          "IP": "Transport Type"
+        }
+      },
+      "reconfigure_modbus_serial": {
+        "title": "Change Modbus connection",
+        "description": "Devices, entities and their history are kept. The hub restarts with the new settings.",
+        "data": {
+          "serial_port": "Serial Port",
+          "baudrate": "Baud Rate",
+          "parity": "Parity",
+          "stopbits": "Stop Bits",
+          "bytesize": "Data Bits"
+        }
+      },
+      "reconfigure_snmp": {
+        "title": "Change SNMP connection",
+        "description": "Devices, entities and their history are kept. The hub restarts with the new settings.",
+        "data": {
+          "host": "Host / IP Address",
+          "port": "Port",
+          "community": "Community String",
+          "version": "SNMP Version"
+        }
+      },
+      "reconfigure_mqtt": {
+        "title": "Change MQTT connection",
+        "description": "Devices, entities and their history are kept. The hub restarts with the new settings.",
+        "data": {
+          "broker": "Broker",
+          "port": "Port",
+          "username": "Username",
+          "password": "Password",
+          "tls": "Use TLS (encrypted connection)"
+        },
+        "data_description": {
+          "broker": "Hostname or IP address of the MQTT broker",
+          "username": "Leave empty for a broker without login",
+          "password": "Leave empty to keep the current password",
+          "port": "Usually 1883, or 8883 with TLS",
+          "tls": "The broker's certificate must be trusted by the system"
+        }
+      },
+      "reconfigure_bacnet": {
+        "title": "Change BACnet connection",
+        "description": "Devices, entities and their history are kept. The hub restarts with the new settings.",
+        "data": {
+          "host": "IP Address",
+          "device_id": "Device ID (Instance)",
+          "port": "UDP Port",
+          "network_number": "Network Number (Optional)"
+        }
       }
     },
     "error": {
@@ -125,11 +183,14 @@
       "discovery_timeout": "Device discovery timed out. Check network and try again.",
       "discovery_failed": "Discovery failed. Check network or use manual entry.",
       "invalid_input": "Invalid input values. Check device ID and network number.",
-      "required": "This field is required."
+      "required": "This field is required.",
+      "already_configured": "Another hub already uses this connection."
     },
     "abort": {
       "template_exported": "Template exported successfully",
-      "template_deleted": "Template deleted successfully"
+      "template_deleted": "Template deleted successfully",
+      "already_configured": "A hub with this connection already exists.",
+      "reconfigure_successful": "The connection was changed."
     }
   },
   "options": {
